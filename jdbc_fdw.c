@@ -48,6 +48,8 @@
 #include "parser/parsetree.h"
 #include "parser/parse_relation.h"
 #include "utils/builtins.h"
+#include "utils/formatting.h"
+#include "catalog/pg_collation.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -359,6 +361,8 @@ static void jdbc_add_foreign_final_paths(PlannerInfo *root, RelOptInfo *input_re
 );
 
 static void jdbc_execute_commands(List *cmd_list);
+static List *jdbc_import_named_tables(ImportForeignSchemaStmt *stmt, ForeignServer *server,
+									  JDBCUtilsInfo * jdbcUtilsInfo, bool recreate);
 
 static void jdbc_bind_junk_column_value(jdbcFdwModifyState * fmstate,
 										TupleTableSlot *slot,
@@ -3152,7 +3156,26 @@ jdbcImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 
 	server = GetForeignServer(serverOid);
 	user = GetUserMapping(GetUserId(), server->serverid);
+
+	/*
+	 * ADS free tables are plain files: DatabaseMetaData cannot list them, so
+	 * the tables must be named.
+	 */
+	if (stmt->list_type != FDW_IMPORT_SCHEMA_LIMIT_TO &&
+		jdbc_get_dialect(server) == JDBC_DIALECT_ADS)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_TABLE_NOT_FOUND),
+				 errmsg("IMPORT FOREIGN SCHEMA needs LIMIT TO for dialect \"ads\""),
+				 errhint("Advantage free tables cannot be listed; name them with LIMIT TO (...).")));
+
 	jdbcUtilsInfo = jdbc_get_jdbc_utils_obj(server, user, false);
+
+	if (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO)
+	{
+		commands = jdbc_import_named_tables(stmt, server, jdbcUtilsInfo, recreate);
+		jdbc_remove_error_callback(errcallback);
+		return commands;
+	}
 
 	schema_list = jq_get_schema_info(jdbcUtilsInfo);
 	if (schema_list != NIL)
@@ -3216,6 +3239,83 @@ jdbcImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 
 	/* Uninstall error context callback. */
 	jdbc_remove_error_callback(errcallback);
+
+	return commands;
+}
+
+/*
+ * jdbc_import_named_tables
+ *		Build CREATE FOREIGN TABLE commands for the tables named in LIMIT TO,
+ *		reading their columns from result-set metadata.  Local names are the
+ *		LIMIT TO names (core code filters on them); remote table and column
+ *		names are kept in table_name and column_name options.
+ */
+static List *
+jdbc_import_named_tables(ImportForeignSchemaStmt *stmt, ForeignServer *server,
+						 JDBCUtilsInfo * jdbcUtilsInfo, bool recreate)
+{
+	List	   *commands = NIL;
+	List	   *commands_drop = NIL;
+	List	   *table_names = NIL;
+	List	   *schema_list;
+	ListCell   *lc;
+	StringInfoData buf;
+
+	foreach(lc, stmt->table_list)
+		table_names = lappend(table_names, ((RangeVar *) lfirst(lc))->relname);
+
+	schema_list = jq_describe_tables(jdbcUtilsInfo, table_names);
+
+	initStringInfo(&buf);
+	foreach(lc, schema_list)
+	{
+		JtableInfo *tableInfo = (JtableInfo *) lfirst(lc);
+		ListCell   *column_lc;
+		bool		first_column = true;
+
+		if (recreate)
+		{
+			resetStringInfo(&buf);
+			appendStringInfo(&buf, "DROP FOREIGN TABLE IF EXISTS %s.%s",
+							 quote_identifier(stmt->local_schema),
+							 quote_identifier(tableInfo->table_name));
+			commands_drop = lappend(commands_drop, pstrdup(buf.data));
+		}
+
+		resetStringInfo(&buf);
+		appendStringInfo(&buf, "CREATE FOREIGN TABLE %s%s (",
+						 recreate ? "" : "IF NOT EXISTS ",
+						 quote_identifier(tableInfo->table_name));
+		foreach(column_lc, tableInfo->column_info)
+		{
+			JcolumnInfo *columnInfo = (JcolumnInfo *) lfirst(column_lc);
+			char	   *local_name;
+
+			if (strcmp(columnInfo->column_type, "UNKNOWN") == 0)
+			{
+				elog(WARNING, "table %s: skipping column %s with a type jdbc_fdw cannot map",
+					 tableInfo->table_name, columnInfo->column_name);
+				continue;
+			}
+			local_name = str_tolower(columnInfo->column_name,
+									 strlen(columnInfo->column_name),
+									 DEFAULT_COLLATION_OID);
+			if (!first_column)
+				appendStringInfoString(&buf, ", ");
+			first_column = false;
+			appendStringInfo(&buf, "%s %s OPTIONS (column_name %s)",
+							 quote_identifier(local_name),
+							 columnInfo->column_type,
+							 quote_literal_cstr(columnInfo->column_name));
+		}
+		appendStringInfo(&buf, ") SERVER %s OPTIONS (table_name %s);",
+						 quote_identifier(server->servername),
+						 quote_literal_cstr(tableInfo->table_name));
+		commands = lappend(commands, pstrdup(buf.data));
+	}
+
+	if (recreate)
+		jdbc_execute_commands(commands_drop);
 
 	return commands;
 }

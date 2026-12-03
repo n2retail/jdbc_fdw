@@ -1480,8 +1480,8 @@ jq_get_exception()
 		exceptionMsg = (jstring) (*Jenv)->CallObjectMethod(Jenv, exc, exceptionMsgID);
 		exceptionString = jdbc_convert_string_to_cstring((jobject) exceptionMsg);
 		err_msg = pstrdup(exceptionString);
-		ereport(DEBUG3, (errmsg("%s", err_msg)));
-		ereport(ERROR, (errmsg("remote server returned an error")));
+		ereport(ERROR, (errmsg("remote server returned an error"),
+						errdetail("%s", err_msg)));
 	}
 	return;
 }
@@ -1918,4 +1918,58 @@ jq_release_all_result_sets(void)
 
 	jdbc_detach_jvm();
 	Jenv = NULL;
+}
+
+/*
+ * jq_describe_tables
+ *		Column information for the given remote tables, read from result-set
+ *		metadata (JDBCUtils.describeTable) instead of DatabaseMetaData.
+ */
+List *
+jq_describe_tables(JDBCUtilsInfo * jdbcUtilsInfo, List *table_names)
+{
+	jobject		JDBCUtilsObject;
+	jclass		JDBCUtilsClass;
+	jmethodID	idDescribeTable;
+	List	   *schema_list = NIL;
+	ListCell   *lc;
+
+	jq_get_JDBCUtils(jdbcUtilsInfo, &JDBCUtilsClass, &JDBCUtilsObject);
+	idDescribeTable = (*Jenv)->GetMethodID(Jenv, JDBCUtilsClass, "describeTable", "(Ljava/lang/String;)[Ljava/lang/String;");
+	if (idDescribeTable == NULL)
+		ereport(ERROR, (errmsg("Failed to find the JDBCUtils.describeTable method")));
+
+	foreach(lc, table_names)
+	{
+		char	   *table_name = (char *) lfirst(lc);
+		jstring		jtablename = (*Jenv)->NewStringUTF(Jenv, table_name);
+		jobjectArray columns;
+		JtableInfo *tableInfo;
+		jsize		n;
+		int			i;
+
+		jq_exception_clear();
+		columns = (*Jenv)->CallObjectMethod(Jenv, JDBCUtilsObject, idDescribeTable, jtablename);
+		(*Jenv)->DeleteLocalRef(Jenv, jtablename);
+		jq_get_exception();
+
+		tableInfo = (JtableInfo *) palloc0(sizeof(JtableInfo));
+		tableInfo->table_name = table_name;
+		if (columns != NULL)
+		{
+			n = (*Jenv)->GetArrayLength(Jenv, columns);
+			for (i = 0; i + 1 < n; i += 2)
+			{
+				JcolumnInfo *columnInfo = (JcolumnInfo *) palloc0(sizeof(JcolumnInfo));
+
+				columnInfo->column_name = jdbc_convert_string_to_cstring((jobject) (*Jenv)->GetObjectArrayElement(Jenv, columns, i));
+				columnInfo->column_type = jdbc_convert_string_to_cstring((jobject) (*Jenv)->GetObjectArrayElement(Jenv, columns, i + 1));
+				columnInfo->primary_key = false;
+				tableInfo->column_info = lappend(tableInfo->column_info, columnInfo);
+			}
+			(*Jenv)->DeleteLocalRef(Jenv, columns);
+		}
+		schema_list = lappend(schema_list, tableInfo);
+	}
+	return schema_list;
 }

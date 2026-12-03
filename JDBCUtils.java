@@ -512,6 +512,83 @@ public class JDBCUtils {
   }
 
   /*
+   * describeTable
+   *      Returns column names and PostgreSQL types, alternating, read from the
+   *      metadata of an empty "SELECT * ... WHERE 1=0".  Works for drivers
+   *      whose DatabaseMetaData cannot list tables or columns, such as
+   *      Advantage Database Server free tables.
+   */
+  public String[] describeTable(String tableName) throws SQLException {
+    checkConnExist();
+    Connection c = conn.getConnection();
+    String q = c.getMetaData().getIdentifierQuoteString();
+    if (q == null || q.trim().isEmpty()) {
+      q = "";
+    }
+    String quoted = q.isEmpty() ? tableName : q + tableName.replace(q, q + q) + q;
+    String sql = "SELECT * FROM " + quoted + " WHERE 1=0";
+    try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      ResultSetMetaData md = rs.getMetaData();
+      String[] result = new String[md.getColumnCount() * 2];
+      for (int i = 1; i <= md.getColumnCount(); i++) {
+        result[(i - 1) * 2] = md.getColumnName(i);
+        result[(i - 1) * 2 + 1] = pgTypeFor(md, i);
+      }
+      return result;
+    }
+  }
+
+  private static String pgTypeFor(ResultSetMetaData md, int i) throws SQLException {
+    int precision = md.getPrecision(i);
+    int scale = md.getScale(i);
+    switch (md.getColumnType(i)) {
+      case Types.CHAR:
+      case Types.NCHAR:
+      case Types.VARCHAR:
+      case Types.NVARCHAR:
+        return precision > 0 && precision <= 10485760 ? "varchar(" + precision + ")" : "text";
+      case Types.LONGVARCHAR:
+      case Types.LONGNVARCHAR:
+      case Types.CLOB:
+      case Types.NCLOB:
+        return "text";
+      case Types.NUMERIC:
+      case Types.DECIMAL:
+        return precision > 0 && precision <= 1000 ? "numeric(" + precision + "," + Math.max(scale, 0) + ")" : "numeric";
+      case Types.TINYINT:
+      case Types.SMALLINT:
+        return "smallint";
+      case Types.INTEGER:
+        return "integer";
+      case Types.BIGINT:
+        return "bigint";
+      case Types.REAL:
+        return "real";
+      case Types.FLOAT:
+      case Types.DOUBLE:
+        return "double precision";
+      case Types.BIT:
+      case Types.BOOLEAN:
+        return "boolean";
+      case Types.DATE:
+        return "date";
+      case Types.TIME:
+        return "time";
+      case Types.TIMESTAMP:
+        return "timestamp";
+      case Types.TIMESTAMP_WITH_TIMEZONE:
+        return "timestamptz";
+      case Types.BINARY:
+      case Types.VARBINARY:
+      case Types.LONGVARBINARY:
+      case Types.BLOB:
+        return "bytea";
+      default:
+        return "UNKNOWN";
+    }
+  }
+
+  /*
    * getPrimaryKey
    *      Returns the column name
    */
