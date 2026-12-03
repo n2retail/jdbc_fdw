@@ -25,13 +25,15 @@ public class JDBCConnection {
     private long mapping_hashvalue; // keep the uint32 val
 
     private int queryTimeoutValue;
+    private int fetchSize;
     private static JDBCDriverLoader jdbcDriverLoader;
 
     /* JDBC connection hash map */
     private static ConcurrentHashMap<Integer, JDBCConnection> ConnectionHash = new ConcurrentHashMap<Integer, JDBCConnection>();
 
-    public JDBCConnection(Connection conn, boolean invalidate, long server_hashvalue, long mapping_hashvalue, int queryTimeoutValue) {
+    public JDBCConnection(Connection conn, boolean invalidate, long server_hashvalue, long mapping_hashvalue, int queryTimeoutValue, int fetchSize) {
         this.conn = conn;
+        this.fetchSize = fetchSize;
         this.invalidate = invalidate;
         this.server_hashvalue = server_hashvalue;
         this.mapping_hashvalue = mapping_hashvalue;
@@ -82,6 +84,11 @@ public class JDBCConnection {
         }
     }
 
+    /* rows fetched per round trip */
+    public int getFetchSize() {
+        return fetchSize;
+    }
+
     /* get query timeout value */
     public int getQueryTimeout() {
         return queryTimeoutValue;
@@ -117,6 +124,7 @@ public class JDBCConnection {
         String password = options[3];
         String qTimeoutValue = options[4];
         String fileName = options[5];
+        int fetchSize = options.length > 6 ? Integer.parseInt(options[6]) : 0;
 
         try {
             File JarFile = new File(fileName);
@@ -140,7 +148,7 @@ public class JDBCConnection {
             if (conn == null)
                 throw new SQLException("Cannot connect server: " + url);
 
-            JDBCConnection Jconn = new JDBCConnection(conn, false, server_hashvalue, mapping_hashvalue, Integer.parseInt(qTimeoutValue));
+            JDBCConnection Jconn = new JDBCConnection(conn, false, server_hashvalue, mapping_hashvalue, Integer.parseInt(qTimeoutValue), fetchSize);
 
             /* cache new connection */
             System.out.println("Create new connection " + key);

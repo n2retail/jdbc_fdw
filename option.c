@@ -145,6 +145,17 @@ jdbc_fdw_validator(PG_FUNCTION_ARGS)
 			/* these accept only boolean values */
 			(void) defGetBoolean(def);
 		}
+		else if (strcmp(def->defname, "fetch_size") == 0)
+		{
+			char	   *value = defGetString(def);
+			char	   *end;
+			long		n = strtol(value, &end, 10);
+
+			if (*value == '\0' || *end != '\0' || n < 1 || n > INT_MAX)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("\"fetch_size\" must be a positive integer: %s", value)));
+		}
 		else if (strcmp(def->defname, "dialect") == 0)
 		{
 			char	   *value = defGetString(def);
@@ -222,6 +233,8 @@ init_jdbcfdw_options(void)
 		{"use_remote_estimate", ForeignTableRelationId, false},
 		/* SQL dialect of the remote server */
 		{"dialect", ForeignServerRelationId, false},
+		/* rows fetched per round trip */
+		{"fetch_size", ForeignServerRelationId, false},
 		{NULL, InvalidOid, false}
 	};
 
