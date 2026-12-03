@@ -2658,6 +2658,18 @@ jdbc_add_foreign_final_paths(PlannerInfo *root, RelOptInfo *input_rel,
 		return;
 
 	/*
+	 * ADS's TOP n [START AT m] takes literals only, so push down only when
+	 * both values are non-null constants (not LIMIT ALL or a parameter).
+	 */
+	if (jdbc_get_dialect(ifpinfo->server) == JDBC_DIALECT_ADS &&
+		(!IsA(parse->limitCount, Const) ||
+		 ((Const *) parse->limitCount)->constisnull ||
+		 (parse->limitOffset &&
+		  (!IsA(parse->limitOffset, Const) ||
+		   ((Const *) parse->limitOffset)->constisnull))))
+		return;
+
+	/*
 	 * Also, the LIMIT/OFFSET cannot be pushed down, if their expressions are
 	 * not safe to remote.
 	 */

@@ -151,6 +151,7 @@ static void jdbc_deparse_relabel_type(RelabelType *node, deparse_expr_cxt *conte
 static void jdbc_deparse_bool_expr(BoolExpr *node, deparse_expr_cxt *context);
 static void jdbc_deparse_null_test(NullTest *node, deparse_expr_cxt *context);
 static void jdbc_append_limit_clause(deparse_expr_cxt *context);
+static void jdbc_append_top_clause(StringInfo buf, PlannerInfo *root);
 static void jdbc_deparse_array_expr(ArrayExpr *node, deparse_expr_cxt *context);
 static void jdbc_append_function_name(Oid funcid, deparse_expr_cxt *context);
 static const char *jdbc_quote_identifier(const char *ident,
@@ -269,6 +270,27 @@ jdbc_append_limit_clause(deparse_expr_cxt *context)
 	}
 
 	jdbc_reset_transmission_modes(nestlevel);
+}
+
+/*
+ * Deparse LIMIT/OFFSET as Advantage's "TOP n [START AT m]", which follows
+ * SELECT.  START AT is 1-based.  jdbc_add_foreign_final_paths only pushes
+ * LIMIT down for this dialect when both values are non-null constants.
+ */
+static void
+jdbc_append_top_clause(StringInfo buf, PlannerInfo *root)
+{
+	Const	   *count = (Const *) root->parse->limitCount;
+	Const	   *offset = (Const *) root->parse->limitOffset;
+
+	Assert(count && IsA(count, Const) && !count->constisnull);
+	appendStringInfo(buf, "TOP " INT64_FORMAT " ", DatumGetInt64(count->constvalue));
+	if (offset)
+	{
+		Assert(IsA(offset, Const) && !offset->constisnull);
+		appendStringInfo(buf, "START AT " INT64_FORMAT " ",
+						 DatumGetInt64(offset->constvalue) + 1);
+	}
 }
 
 /*
@@ -969,8 +991,8 @@ jdbc_deparse_select_stmt_for_rel(StringInfo buf,
 		}
 	}
 
-	/* Add LIMIT clause if necessary */
-	if (has_limit)
+	/* Add LIMIT clause if necessary; ADS puts TOP after SELECT instead */
+	if (has_limit && jdbc_get_dialect(fpinfo->server) != JDBC_DIALECT_ADS)
 		jdbc_append_limit_clause(&context);
 
 
@@ -1050,6 +1072,8 @@ jdbc_deparse_select_sql(StringInfo buf,
 	 * Construct SELECT list
 	 */
 	appendStringInfoString(buf, "SELECT ");
+	if (has_limit && jdbc_get_dialect(fpinfo->server) == JDBC_DIALECT_ADS)
+		jdbc_append_top_clause(buf, root);
 	if (IS_UPPER_REL(baserel) || fpinfo->is_tlist_func_pushdown == true)
 	{
 		deparseExplicitTargetList(tlist, false, retrieved_attrs, &context);

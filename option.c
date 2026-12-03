@@ -145,6 +145,16 @@ jdbc_fdw_validator(PG_FUNCTION_ARGS)
 			/* these accept only boolean values */
 			(void) defGetBoolean(def);
 		}
+		else if (strcmp(def->defname, "dialect") == 0)
+		{
+			char	   *value = defGetString(def);
+
+			if (strcmp(value, "ansi") != 0 && strcmp(value, "ads") != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("invalid value for option \"dialect\": %s", value),
+						 errhint("Valid values are \"ansi\" and \"ads\".")));
+		}
 		else if (strcmp(def->defname, "fdw_startup_cost") == 0 ||
 				 strcmp(def->defname, "fdw_tuple_cost") == 0)
 		{
@@ -210,6 +220,8 @@ init_jdbcfdw_options(void)
 		{"key", AttributeRelationId, false},
 		{"column_name", AttributeRelationId, false},
 		{"use_remote_estimate", ForeignTableRelationId, false},
+		/* SQL dialect of the remote server */
+		{"dialect", ForeignServerRelationId, false},
 		{NULL, InvalidOid, false}
 	};
 
@@ -350,4 +362,23 @@ jdbc_extract_connection_options(List *defelems, const char **keywords,
 		}
 	}
 	return i;
+}
+
+/*
+ * Return the SQL dialect configured for the given server.
+ */
+JdbcDialect
+jdbc_get_dialect(ForeignServer *server)
+{
+	ListCell   *lc;
+
+	foreach(lc, server->options)
+	{
+		DefElem    *def = (DefElem *) lfirst(lc);
+
+		if (strcmp(def->defname, "dialect") == 0 &&
+			strcmp(defGetString(def), "ads") == 0)
+			return JDBC_DIALECT_ADS;
+	}
+	return JDBC_DIALECT_ANSI;
 }

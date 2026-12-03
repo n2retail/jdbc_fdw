@@ -126,7 +126,18 @@ extern void jdbc_release_jdbc_utils_obj(void);
 extern void jdbc_fdw_report_error(int elevel, Jresult * res, JDBCUtilsInfo * jdbcUtilsInfo,
 								  bool clear, const char *sql);
 
+/*
+ * SQL dialect of the remote server.  ANSI uses LIMIT/OFFSET; Advantage
+ * Database Server uses TOP n [START AT m].
+ */
+typedef enum JdbcDialect
+{
+	JDBC_DIALECT_ANSI,
+	JDBC_DIALECT_ADS
+} JdbcDialect;
+
 /* in option.c */
+extern JdbcDialect jdbc_get_dialect(ForeignServer *server);
 extern int	jdbc_extract_connection_options(List *defelems,
 											const char **keywords,
 											const char **values);
