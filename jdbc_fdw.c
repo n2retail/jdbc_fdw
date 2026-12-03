@@ -187,6 +187,8 @@ typedef struct jdbcFdwScanState
 	 */
 	bool		params_pending;
 	bool		null_param;		/* a bound value is NULL: no rows */
+	char	   *prepared_sql;	/* text prepared under resultSetID, or NULL */
+	MemoryContext scan_cxt;		/* lives as long as the scan */
 }			jdbcFdwScanState;
 
 /*
@@ -284,9 +286,7 @@ static void jdbcEndDirectModify(ForeignScanState *node);
 static void jdbcExplainDirectModify(ForeignScanState *node, ExplainState *es);
 #endif
 static void jdbc_bind_params_and_execute(ForeignScanState *node);
-static bool jdbc_bind_param_values(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID,
-								   List *param_exprs, ExprContext *econtext,
-								   int num_value_exprs);
+struct JdbcParamValues;
 static bool jdbc_ec_member_matches_foreign(PlannerInfo *root, RelOptInfo *rel,
 										   EquivalenceClass *ec, EquivalenceMember *em,
 										   void *arg);
@@ -1491,9 +1491,15 @@ jdbcBeginForeignScan(ForeignScanState *node, int eflags)
 	 * Parameter values (outer rows of a parameterized scan, or Params) are
 	 * only known at fetch time, so prepare now and execute in Iterate.
 	 */
+	fsstate->scan_cxt = estate->es_query_cxt;
 	if (numParams > 0)
 	{
-		(void) jq_prepare(fsstate->jdbcUtilsInfo, fsstate->query, NULL, &fsstate->resultSetID);
+		/* with array lists, prepared once their lengths are known */
+		if (strstr(fsstate->query, JDBC_ARRAY_PARAM_MARKER) == NULL)
+		{
+			(void) jq_prepare(fsstate->jdbcUtilsInfo, fsstate->query, NULL, &fsstate->resultSetID);
+			fsstate->prepared_sql = fsstate->query;
+		}
 		fsstate->params_pending = true;
 	}
 	else
@@ -1535,26 +1541,45 @@ jdbcIterateForeignScan(ForeignScanState *node)
 }
 
 /*
- * Evaluate parameter expressions and bind them to the prepared statement in
- * placeholder order.  The first num_value_exprs expressions are values
- * (UPDATE SET): a NULL is bound as NULL.  The rest are conditions: a NULL
- * means no row can match (strict operators, see jdbc_param_clause_is_safe)
- * and false is returned without binding further.  An array-valued
- * expression is an IN list, bound element by element; a NULL element takes
- * a non-NULL sibling's value.
+ * Parameter values flattened in placeholder order, plus the length of each
+ * expandable array list (JDBC_ARRAY_PARAM_MARKER) in query order.
+ */
+typedef struct JdbcParamValues
+{
+	int			n;
+	Oid		   *types;
+	Datum	   *values;
+	bool	   *nulls;
+	int			nlists;
+	int		   *list_lengths;
+} JdbcParamValues;
+
+/*
+ * Evaluate parameter expressions into placeholder order.  The first
+ * num_value_exprs expressions are values (UPDATE SET): a NULL is bound as
+ * NULL.  The rest are conditions: a NULL means no row can match (strict
+ * operators, see jdbc_param_clause_is_safe) and false is returned.  An
+ * array-valued expression is an IN list, bound element by element; a NULL
+ * element takes a non-NULL sibling's value, and an empty or all-NULL list
+ * matches nothing.  An array that isn't an ArrayExpr has a length known only
+ * now and expands a JDBC_ARRAY_PARAM_MARKER.  Values live in the current
+ * memory context.
  */
 static bool
-jdbc_bind_param_values(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID,
-					   List *param_exprs, ExprContext *econtext,
-					   int num_value_exprs)
+jdbc_eval_param_values(List *param_exprs, ExprContext *econtext,
+					   int num_value_exprs, JdbcParamValues *pv)
 {
-	MemoryContext oldcontext;
 	ListCell   *lc;
 	int			expr_index = 0;
-	int			bind_index = 0;
-	bool		ok = true;
+	int			cap = list_length(param_exprs) + 8;
 
-	oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+	pv->n = 0;
+	pv->nlists = 0;
+	pv->types = palloc(sizeof(Oid) * cap);
+	pv->values = palloc(sizeof(Datum) * cap);
+	pv->nulls = palloc(sizeof(bool) * cap);
+	pv->list_lengths = palloc(sizeof(int) * (list_length(param_exprs) + 1));
+
 	foreach(lc, param_exprs)
 	{
 		ExprState  *expr_state = (ExprState *) lfirst(lc);
@@ -1575,10 +1600,7 @@ jdbc_bind_param_values(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID,
 			int			i;
 
 			if (isnull)
-			{
-				ok = false;
-				break;
-			}
+				return false;
 			get_typlenbyvalalign(elemtype, &elemlen, &elembyval, &elemalign);
 			deconstruct_array(DatumGetArrayTypeP(value), elemtype, elemlen,
 							  elembyval, elemalign, &elems, &nulls, &nelems);
@@ -1586,32 +1608,125 @@ jdbc_bind_param_values(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID,
 				if (!nulls[i])
 					first_nonnull = i;
 			if (first_nonnull < 0)
+				return false;
+			if (!IsA(expr_state->expr, ArrayExpr))
+				pv->list_lengths[pv->nlists++] = nelems;
+			if (pv->n + nelems > cap)
 			{
-				ok = false;
-				break;
+				cap = (pv->n + nelems) * 2;
+				pv->types = repalloc(pv->types, sizeof(Oid) * cap);
+				pv->values = repalloc(pv->values, sizeof(Datum) * cap);
+				pv->nulls = repalloc(pv->nulls, sizeof(bool) * cap);
 			}
 			for (i = 0; i < nelems; i++)
 			{
-				bool		elemnull = false;
-
-				jq_bind_sql_var(jdbcUtilsInfo, elemtype, bind_index++,
-								nulls[i] ? elems[first_nonnull] : elems[i],
-								&elemnull, resultSetID);
+				pv->types[pv->n] = elemtype;
+				pv->values[pv->n] = nulls[i] ? elems[first_nonnull] : elems[i];
+				pv->nulls[pv->n] = false;
+				pv->n++;
 			}
 		}
 		else
 		{
 			if (isnull && expr_index >= num_value_exprs)
+				return false;
+			if (pv->n >= cap)
 			{
-				ok = false;
-				break;
+				cap *= 2;
+				pv->types = repalloc(pv->types, sizeof(Oid) * cap);
+				pv->values = repalloc(pv->values, sizeof(Datum) * cap);
+				pv->nulls = repalloc(pv->nulls, sizeof(bool) * cap);
 			}
-			jq_bind_sql_var(jdbcUtilsInfo, type, bind_index++, value, &isnull, resultSetID);
+			pv->types[pv->n] = type;
+			pv->values[pv->n] = value;
+			pv->nulls[pv->n] = isnull;
+			pv->n++;
 		}
 		expr_index++;
 	}
-	MemoryContextSwitchTo(oldcontext);
-	return ok;
+	return true;
+}
+
+/*
+ * Replace each JDBC_ARRAY_PARAM_MARKER in query (outside string literals and
+ * quoted identifiers) with as many placeholders as its list has elements.
+ */
+static char *
+jdbc_expand_array_params(const char *query, const JdbcParamValues *pv)
+{
+	StringInfoData buf;
+	const char *p = query;
+	char		quote = 0;
+	int			list = 0;
+	size_t		mlen = strlen(JDBC_ARRAY_PARAM_MARKER);
+
+	initStringInfo(&buf);
+	while (*p)
+	{
+		if (quote)
+		{
+			if (*p == quote)
+				quote = 0;		/* a doubled quote reopens on the next char */
+			appendStringInfoChar(&buf, *p++);
+		}
+		else if (*p == '\'' || *p == '"')
+		{
+			quote = *p;
+			appendStringInfoChar(&buf, *p++);
+		}
+		else if (strncmp(p, JDBC_ARRAY_PARAM_MARKER, mlen) == 0)
+		{
+			int			i;
+
+			if (list >= pv->nlists)
+				elog(ERROR, "jdbc_fdw: more array parameter lists in the query than values");
+			for (i = 0; i < pv->list_lengths[list]; i++)
+				appendStringInfoString(&buf, i == 0 ? "?" : ", ?");
+			list++;
+			p += mlen;
+		}
+		else
+			appendStringInfoChar(&buf, *p++);
+	}
+	return buf.data;
+}
+
+/*
+ * Make sure the statement prepared under *resultSetID is query with its
+ * array lists expanded for these values; re-prepare when the text changes
+ * (a different number of list elements).  *prepared_sql (allocated in cxt)
+ * remembers the text.
+ */
+static void
+jdbc_prepare_for_values(JDBCUtilsInfo * jdbcUtilsInfo, const char *query,
+						const JdbcParamValues *pv, MemoryContext cxt,
+						char **prepared_sql, int *resultSetID)
+{
+	char	   *sql;
+
+	if (strstr(query, JDBC_ARRAY_PARAM_MARKER) == NULL)
+		return;					/* prepared once in Begin */
+	sql = jdbc_expand_array_params(query, pv);
+	if (*prepared_sql != NULL && strcmp(*prepared_sql, sql) == 0)
+		return;
+	if (*prepared_sql != NULL && jdbc_utils_obj_is_live(jdbcUtilsInfo))
+		jq_release_resultset_id(jdbcUtilsInfo, *resultSetID);
+	(void) jq_prepare(jdbcUtilsInfo, sql, NULL, resultSetID);
+	*prepared_sql = MemoryContextStrdup(cxt, sql);
+}
+
+static void
+jdbc_bind_param_values(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID,
+					   const JdbcParamValues *pv)
+{
+	int			i;
+
+	for (i = 0; i < pv->n; i++)
+	{
+		bool		isnull = pv->nulls[i];
+
+		jq_bind_sql_var(jdbcUtilsInfo, pv->types[i], i, pv->values[i], &isnull, resultSetID);
+	}
 }
 
 /*
@@ -1624,15 +1739,24 @@ jdbc_bind_params_and_execute(ForeignScanState *node)
 	jdbcFdwScanState *fsstate = (jdbcFdwScanState *) node->fdw_state;
 	ExprContext *econtext = node->ss.ps.ps_ExprContext;
 
+	JdbcParamValues pv;
+	MemoryContext oldcontext;
+
 	/*
 	 * Parameters only appear in conditions that a NULL can't satisfy
 	 * (jdbc_param_clause_is_safe), so a NULL one means no row can match;
 	 * don't send it, since the remote may compare NULLs differently.
 	 */
-	fsstate->null_param = !jdbc_bind_param_values(fsstate->jdbcUtilsInfo, fsstate->resultSetID,
-												  fsstate->param_exprs, econtext, 0);
+	oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+	fsstate->null_param = !jdbc_eval_param_values(fsstate->param_exprs, econtext, 0, &pv);
 	if (!fsstate->null_param)
+	{
+		jdbc_prepare_for_values(fsstate->jdbcUtilsInfo, fsstate->query, &pv, fsstate->scan_cxt,
+								&fsstate->prepared_sql, &fsstate->resultSetID);
+		jdbc_bind_param_values(fsstate->jdbcUtilsInfo, fsstate->resultSetID, &pv);
 		jq_exec_prepared_query(fsstate->jdbcUtilsInfo, fsstate->resultSetID);
+	}
+	MemoryContextSwitchTo(oldcontext);
 }
 
 /*
@@ -1689,7 +1813,8 @@ jdbcEndForeignScan(ForeignScanState *node)
 	 * Close the prepared statement of a parameterized scan, unless another
 	 * scan's end already released (and closed) every connection.
 	 */
-	if (fsstate->numParams > 0 && jdbc_utils_obj_is_live(fsstate->jdbcUtilsInfo))
+	if (fsstate->numParams > 0 && fsstate->prepared_sql != NULL &&
+		jdbc_utils_obj_is_live(fsstate->jdbcUtilsInfo))
 		jq_release_resultset_id(fsstate->jdbcUtilsInfo, fsstate->resultSetID);
 
 	/* Release remote connection */
@@ -3881,6 +4006,7 @@ typedef struct jdbcFdwDirectModifyState
 	bool		set_processed;
 	List	   *param_exprs;
 	int			resultSetID;
+	char	   *prepared_sql;	/* text prepared under resultSetID, or NULL */
 	bool		executed;
 } jdbcFdwDirectModifyState;
 
@@ -4040,7 +4166,12 @@ jdbcBeginDirectModify(ForeignScanState *node, int eflags)
 	dmstate->set_processed = intVal(list_nth(fsplan->fdw_private, FdwDirectModifyPrivateSetProcessed)) != 0;
 	dmstate->param_exprs = ExecInitExprList(fsplan->fdw_exprs, (PlanState *) node);
 
-	(void) jq_prepare(dmstate->jdbcUtilsInfo, dmstate->query, NULL, &dmstate->resultSetID);
+	/* with array lists, prepared once their lengths are known */
+	if (strstr(dmstate->query, JDBC_ARRAY_PARAM_MARKER) == NULL)
+	{
+		(void) jq_prepare(dmstate->jdbcUtilsInfo, dmstate->query, NULL, &dmstate->resultSetID);
+		dmstate->prepared_sql = dmstate->query;
+	}
 	jdbc_remove_error_callback(errcallback);
 }
 
@@ -4052,6 +4183,8 @@ jdbcIterateDirectModify(ForeignScanState *node)
 	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
 	ExprContext *econtext = node->ss.ps.ps_ExprContext;
 	ErrorContextCallback *errcallback;
+	JdbcParamValues pv;
+	MemoryContext oldcontext;
 	bool		null_condition;
 	int			affected = 0;
 
@@ -4064,9 +4197,17 @@ jdbcIterateDirectModify(ForeignScanState *node)
 	 * Bind the parameters.  A NULL in a WHERE parameter matches no row, so
 	 * nothing is sent; a NULL SET value is stored as NULL.
 	 */
-	null_condition = !jdbc_bind_param_values(dmstate->jdbcUtilsInfo, dmstate->resultSetID,
-											 dmstate->param_exprs, econtext,
-											 dmstate->num_set_params);
+	oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+	null_condition = !jdbc_eval_param_values(dmstate->param_exprs, econtext,
+											 dmstate->num_set_params, &pv);
+	if (!null_condition)
+	{
+		jdbc_prepare_for_values(dmstate->jdbcUtilsInfo, dmstate->query, &pv,
+								estate->es_query_cxt, &dmstate->prepared_sql,
+								&dmstate->resultSetID);
+		jdbc_bind_param_values(dmstate->jdbcUtilsInfo, dmstate->resultSetID, &pv);
+	}
+	MemoryContextSwitchTo(oldcontext);
 
 	if (!null_condition)
 	{
@@ -4087,7 +4228,7 @@ jdbcEndDirectModify(ForeignScanState *node)
 
 	if (dmstate == NULL)
 		return;
-	if (jdbc_utils_obj_is_live(dmstate->jdbcUtilsInfo))
+	if (dmstate->prepared_sql != NULL && jdbc_utils_obj_is_live(dmstate->jdbcUtilsInfo))
 		jq_release_resultset_id(dmstate->jdbcUtilsInfo, dmstate->resultSetID);
 	jdbc_release_jdbc_utils_obj();
 }

@@ -704,8 +704,12 @@ jdbc_foreign_expr_walker(Node *node,
 			{
 				Param	   *p = (Param *) node;
 
-				/* Sent as a bound parameter, like an outer Var. */
-				if (!jdbc_is_bindable_type(p->paramtype))
+				/*
+				 * Sent as a bound parameter, like an outer Var; an array
+				 * parameter only as an IN list (jdbc_param_clause_is_safe).
+				 */
+				if (!jdbc_is_bindable_type(p->paramtype) &&
+					!jdbc_is_bindable_type(get_element_type(p->paramtype)))
 					return false;
 				if (p->paramcollid != InvalidOid &&
 					p->paramcollid != DEFAULT_COLLATION_OID &&
@@ -2240,8 +2244,14 @@ jdbc_param_clause_is_safe(Expr *expr, Relids relids)
 		array = jdbc_strip_array_relabel(array);
 
 		if (!saop->useOr || opname == NULL || strcmp(opname, "=") != 0 ||
-			jdbc_contains_param_leaf_walker(linitial(saop->args), relids) ||
-			!IsA(array, ArrayExpr) ||
+			jdbc_contains_param_leaf_walker(linitial(saop->args), relids))
+			return false;
+
+		/* x = ANY($1): an array parameter, expanded at execution */
+		if (jdbc_is_param_leaf(array, relids))
+			return jdbc_is_bindable_type(get_element_type(exprType(array)));
+
+		if (!IsA(array, ArrayExpr) ||
 			!jdbc_is_bindable_type(((ArrayExpr *) array)->element_typeid))
 			return false;
 		foreach(lc, ((ArrayExpr *) array)->elements)
@@ -2263,7 +2273,8 @@ jdbc_param_clause_is_safe(Expr *expr, Relids relids)
 	{
 		Node	   *arg = (Node *) lfirst(lc);
 
-		if (jdbc_contains_param_leaf_walker(arg, relids) && !jdbc_is_param_leaf(arg, relids))
+		if (jdbc_contains_param_leaf_walker(arg, relids) &&
+			(!jdbc_is_param_leaf(arg, relids) || !jdbc_is_bindable_type(exprType(arg))))
 			return false;
 	}
 	return true;
@@ -2869,6 +2880,17 @@ jdbc_deparse_scalar_array_op_expr(ScalarArrayOpExpr *node, deparse_expr_cxt *con
 				break;
 			}
 		default:
+			/*
+			 * x = ANY($1) with an array parameter: one placeholder per
+			 * element, expanded at execution (JDBC_ARRAY_PARAM_MARKER).
+			 */
+			if (useIn && strcmp(opname, "=") == 0 && context->params_list &&
+				jdbc_is_param_leaf((Node *) arg2, context->scanrel->relids))
+			{
+				appendStringInfoString(buf, JDBC_ARRAY_PARAM_MARKER);
+				*context->params_list = lappend(*context->params_list, arg2);
+				break;
+			}
 			elog(ERROR, "unsupported expression type for deparse: %d", (int) nodeTag(node));
 			break;
 	}

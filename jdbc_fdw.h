@@ -140,6 +140,14 @@ typedef enum JdbcDialect
 	JDBC_DIALECT_ADS
 } JdbcDialect;
 
+/*
+ * Placeholder for a parameter list whose length is known only at execution
+ * (x = ANY($1) with an array parameter): the executor replaces it with one
+ * "?" per array element.  It can't occur in deparsed SQL otherwise (outside
+ * string literals and quoted identifiers, which the replacement skips).
+ */
+#define JDBC_ARRAY_PARAM_MARKER "?[]"
+
 /* in deparse.c */
 extern bool jdbc_is_bindable_type(Oid type);
 extern bool jdbc_is_foreign_value_expr(PlannerInfo *root, RelOptInfo *baserel, Expr *expr);
