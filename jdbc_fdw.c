@@ -71,6 +71,14 @@
 
 PG_MODULE_MAGIC;
 
+void		_PG_init(void);
+
+void
+_PG_init(void)
+{
+	jdbc_progress_init();
+}
+
 /* Default CPU cost to start up a foreign query. */
 #define DEFAULT_FDW_STARTUP_COST    100.0
 
@@ -189,6 +197,8 @@ typedef struct jdbcFdwScanState
 	bool		null_param;		/* a bound value is NULL: no rows */
 	char	   *prepared_sql;	/* text prepared under resultSetID, or NULL */
 	MemoryContext scan_cxt;		/* lives as long as the scan */
+
+	JdbcProgressSlot *progress;	/* published progress, or NULL */
 }			jdbcFdwScanState;
 
 /*
@@ -1487,6 +1497,9 @@ jdbcBeginForeignScan(ForeignScanState *node, int eflags)
 	else
 		fsstate->param_values = NULL;
 
+	fsstate->progress = jdbc_progress_start(JDBC_PROGRESS_SCAN, fsstate->rel, fsstate->query,
+											fsplan->scan.plan.plan_rows, estate->es_query_cxt);
+
 	/*
 	 * Parameter values (outer rows of a parameterized scan, or Params) are
 	 * only known at fetch time, so prepare now and execute in Iterate.
@@ -1503,7 +1516,10 @@ jdbcBeginForeignScan(ForeignScanState *node, int eflags)
 		fsstate->params_pending = true;
 	}
 	else
+	{
+		jdbc_progress_execute(fsstate->progress);
 		(void) jq_exec_id(fsstate->jdbcUtilsInfo, fsstate->query, &fsstate->resultSetID);
+	}
 
 	/* Uninstall error context callback. */
 	jdbc_remove_error_callback(errcallback);
@@ -1533,6 +1549,8 @@ jdbcIterateForeignScan(ForeignScanState *node)
 		return ExecClearTuple(node->ss.ss_ScanTupleSlot);
 	}
 	jq_iterate(fsstate->jdbcUtilsInfo, node, fsstate->retrieved_attrs, fsstate->resultSetID);
+	if (!TTS_EMPTY(node->ss.ss_ScanTupleSlot))
+		jdbc_progress_row(fsstate->progress);
 
 	/* Uninstall error context callback. */
 	jdbc_remove_error_callback(errcallback);
@@ -1754,6 +1772,7 @@ jdbc_bind_params_and_execute(ForeignScanState *node)
 		jdbc_prepare_for_values(fsstate->jdbcUtilsInfo, fsstate->query, &pv, fsstate->scan_cxt,
 								&fsstate->prepared_sql, &fsstate->resultSetID);
 		jdbc_bind_param_values(fsstate->jdbcUtilsInfo, fsstate->resultSetID, &pv);
+		jdbc_progress_execute(fsstate->progress);
 		jq_exec_prepared_query(fsstate->jdbcUtilsInfo, fsstate->resultSetID);
 	}
 	MemoryContextSwitchTo(oldcontext);
@@ -1781,6 +1800,7 @@ jdbcReScanForeignScan(ForeignScanState *node)
 	if (!fsstate->cursor_exists || (!fsstate->resultSetID) > 0)
 		return;
 
+	jdbc_progress_execute(fsstate->progress);
 	(void) jq_exec_id(fsstate->jdbcUtilsInfo, fsstate->query, &fsstate->resultSetID);
 
 	/* Uninstall error context callback. */
@@ -1808,6 +1828,9 @@ jdbcEndForeignScan(ForeignScanState *node)
 	/* if fsstate is NULL, we are in EXPLAIN; nothing to do */
 	if (fsstate == NULL)
 		return;
+
+	jdbc_progress_end(fsstate->progress);
+	fsstate->progress = NULL;
 
 	/*
 	 * Close the prepared statement of a parameterized scan, unless another
@@ -3657,17 +3680,21 @@ jdbc_acquire_sample_rows(Relation relation, int elevel, HeapTuple *rows,
 	double		rowstoskip = -1;
 	int			numrows = 0;
 	int			resultSetID;
+	JdbcProgressSlot *progress;
 	ErrorContextCallback *errcallback = jdbc_register_error_callback();
 
 	jdbcUtilsInfo = jdbc_get_jdbc_utils_obj(server, user, false);
 	initStringInfo(&sql);
 	jdbc_deparse_analyze_sql(&sql, relation, &retrieved_attrs, jdbcUtilsInfo->q_char);
+	progress = jdbc_progress_start(JDBC_PROGRESS_ANALYZE, relation, sql.data,
+								   relation->rd_rel->reltuples, CurrentMemoryContext);
 
 	slot = MakeSingleTupleTableSlot(RelationGetDescr(relation), &TTSOpsVirtual);
 	tmp_cxt = AllocSetContextCreate(CurrentMemoryContext, "jdbc_fdw analyze",
 									ALLOCSET_SMALL_SIZES);
 	reservoir_init_selection_state(&rstate, targrows);
 
+	jdbc_progress_execute(progress);
 	(void) jq_exec_id(jdbcUtilsInfo, sql.data, &resultSetID);
 	for (;;)
 	{
@@ -3681,6 +3708,7 @@ jdbc_acquire_sample_rows(Relation relation, int elevel, HeapTuple *rows,
 			break;
 
 		samplerows += 1;
+		jdbc_progress_row(progress);
 		if (numrows < targrows)
 			rows[numrows++] = ExecCopySlotHeapTuple(slot);
 		else
@@ -3701,6 +3729,7 @@ jdbc_acquire_sample_rows(Relation relation, int elevel, HeapTuple *rows,
 		MemoryContextReset(tmp_cxt);
 	}
 	jq_release_resultset_id(jdbcUtilsInfo, resultSetID);
+	jdbc_progress_end(progress);
 	ExecDropSingleTupleTableSlot(slot);
 	MemoryContextDelete(tmp_cxt);
 	jdbc_remove_error_callback(errcallback);

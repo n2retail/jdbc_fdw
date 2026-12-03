@@ -210,4 +210,28 @@ extern void jdbc_deparse_analyze_sql(StringInfo buf, Relation rel,
 									 List **retrieved_attrs, char *q_char);
 extern List *jdbc_build_tlist_to_deparse(RelOptInfo *foreignrel);
 
+/* in progress.c */
+typedef enum JdbcProgressKind
+{
+	JDBC_PROGRESS_SCAN,
+	JDBC_PROGRESS_ANALYZE
+} JdbcProgressKind;
+
+typedef enum JdbcProgressPhase
+{
+	JDBC_PROGRESS_EXECUTING,	/* waiting for the remote's first row */
+	JDBC_PROGRESS_FETCHING
+} JdbcProgressPhase;
+
+typedef struct JdbcProgressSlot JdbcProgressSlot;
+
+extern bool jdbc_track_progress;
+extern void jdbc_progress_init(void);
+extern JdbcProgressSlot *jdbc_progress_start(JdbcProgressKind kind, Relation rel,
+											 const char *sql, double est_rows,
+											 MemoryContext owner_cxt);
+extern void jdbc_progress_execute(JdbcProgressSlot *slot);
+extern void jdbc_progress_row(JdbcProgressSlot *slot);
+extern void jdbc_progress_end(JdbcProgressSlot *slot);
+
 #endif							/* jdbc_fdw_H */

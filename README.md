@@ -60,6 +60,28 @@ SELECT * FROM jdbc_exec(jdbc_svr, 'SELECT * FROM tbl') as t(id int, c1 text, c2 
   2 | def | Fri Dec 31 16:00:00 1999 PST
 ```
 
+#### Progress of running scans
+
+A long foreign scan shows only as `active` in `pg_stat_activity`. `jdbc_fdw_progress()` returns one row per foreign
+scan (or `ANALYZE` of a foreign table) running in any backend: remote SQL, start time, rows fetched so far, remote
+executions (more than one for a parameterized scan or a rescan) and the planner's estimate. The view
+`jdbc_fdw_stat_progress` adds the session's `pg_stat_activity` columns, a percentage and a summary:
+
+```
+SELECT pid, pct, summary FROM jdbc_fdw_stat_progress;
+  pid  | pct  |                                 summary
+-------+------+--------------------------------------------------------------------------
+ 41203 | 44.7 | fetched 4.1M of ~9.2M rows (45%) from droste.trnlot in 2m10s, 31k rows/s
+```
+
+- The total is the planner's per-execution estimate, so it needs `ANALYZE` on the foreign table; for `ANALYZE` itself it
+  is the previous `reltuples`. `phase` is `executing` until the remote returns its first row.
+- `remote_sql` (first 1 KB) is shown under the same rule as `pg_stat_activity.query`.
+- Up to 4 concurrent scans are tracked per backend. `SET jdbc_fdw.track_progress = off` stops publishing.
+- PostgreSQL 17 and later keep the slots in a named DSM segment created on first use. PostgreSQL 15 and 16 need
+  `shared_preload_libraries = 'jdbc_fdw'`; without it the function returns no rows and says so.
+- Needs extension version 1.3 (`ALTER EXTENSION jdbc_fdw UPDATE`).
+
 ### Pushdowning
 
 #### WHERE clause push-down

@@ -1,13 +1,13 @@
 # contrib/jdbc_fdw/Makefile
 
 MODULE_big = jdbc_fdw
-OBJS = jdbc_fdw.o option.o deparse.o connection.o jq.o
+OBJS = jdbc_fdw.o option.o deparse.o connection.o jq.o progress.o
 
 PG_CPPFLAGS = -I$(libpq_srcdir)
 SHLIB_LINK = $(libpq)
 
 EXTENSION = jdbc_fdw
-DATA = jdbc_fdw--1.0.sql jdbc_fdw--1.0--1.1.sql jdbc_fdw--1.2.sql
+DATA = jdbc_fdw--1.0.sql jdbc_fdw--1.0--1.1.sql jdbc_fdw--1.2.sql jdbc_fdw--1.2--1.3.sql jdbc_fdw--1.3.sql
 
 REGRESS = postgresql/new_test postgresql/aggregates postgresql/date postgresql/float8 postgresql/insert postgresql/select postgresql/update postgresql/delete postgresql/float4 postgresql/int4 postgresql/int8 postgresql/ported_postgres_fdw postgresql/exec_function 
 
