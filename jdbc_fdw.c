@@ -367,7 +367,8 @@ static void get_remote_estimate(const char *sql,
 								Cost *startup_cost,
 								Cost *total_cost);
 static void jdbc_prepare_foreign_modify(jdbcFdwModifyState * fmstate);
-static bool jdbc_foreign_grouping_ok(PlannerInfo *root, RelOptInfo *grouped_rel);
+static bool jdbc_foreign_grouping_ok(PlannerInfo *root, RelOptInfo *grouped_rel,
+									 Node *havingQual);
 static void jdbc_add_foreign_grouping_paths(PlannerInfo *root,
 											RelOptInfo *input_rel,
 											RelOptInfo *grouped_rel
@@ -2366,7 +2367,8 @@ jdbcExplainForeignModify(ModifyTableState *mtstate,
  * obtain in this function to jdbcFdwRelationInfo of the input relation.
  */
 static bool
-jdbc_foreign_grouping_ok(PlannerInfo *root, RelOptInfo *grouped_rel)
+jdbc_foreign_grouping_ok(PlannerInfo *root, RelOptInfo *grouped_rel,
+						 Node *havingQual)
 {
 	Query	   *query = root->parse;
 	jdbcFdwRelationInfo *fpinfo = (jdbcFdwRelationInfo *) grouped_rel->fdw_private;
@@ -2508,6 +2510,34 @@ jdbc_foreign_grouping_ok(PlannerInfo *root, RelOptInfo *grouped_rel)
 	}
 
 	/*
+	 * Classify the HAVING conditions (as postgres_fdw): shippable ones are
+	 * sent in a HAVING clause, the others are evaluated locally on the
+	 * grouped rows.
+	 */
+	if (havingQual)
+	{
+		foreach(lc, (List *) havingQual)
+		{
+			Expr	   *expr = (Expr *) lfirst(lc);
+			RestrictInfo *rinfo;
+
+#if PG_VERSION_NUM >= 160000
+			rinfo = make_restrictinfo(root, expr, true, false, false, false,
+									  root->qual_security_level,
+									  grouped_rel->relids, NULL, NULL);
+#else
+			rinfo = make_restrictinfo(root, expr, true, false, false,
+									  root->qual_security_level,
+									  grouped_rel->relids, NULL, NULL);
+#endif
+			if (jdbc_is_foreign_expr(root, grouped_rel, expr))
+				fpinfo->remote_conds = lappend(fpinfo->remote_conds, rinfo);
+			else
+				fpinfo->local_conds = lappend(fpinfo->local_conds, rinfo);
+		}
+	}
+
+	/*
 	 * If there are any local conditions, pull Vars and aggregates from it and
 	 * check whether they are safe to pushdown or not.
 	 */
@@ -2602,11 +2632,10 @@ jdbc_add_foreign_grouping_paths(PlannerInfo *root, RelOptInfo *input_rel,
 
 	/*
 	 * Nothing to be done, if there is no aggregation or grouping required.
-	 * GROUPING SETS and HAVING are not pushed down.
+	 * GROUPING SETS are not pushed down.
 	 */
 	if ((!parse->hasAggs && !parse->groupClause) ||
-		parse->groupingSets ||
-		root->hasHavingQual)
+		parse->groupingSets)
 		return;
 
 #if (PG_VERSION_NUM >= 110000)
@@ -2631,7 +2660,11 @@ jdbc_add_foreign_grouping_paths(PlannerInfo *root, RelOptInfo *input_rel,
 	 * Use HAVING qual from extra. In case of child partition, it will have
 	 * translated Vars.
 	 */
-	if (!jdbc_foreign_grouping_ok(root, grouped_rel))
+#if (PG_VERSION_NUM >= 110000)
+	if (!jdbc_foreign_grouping_ok(root, grouped_rel, extra->havingQual))
+#else
+	if (!jdbc_foreign_grouping_ok(root, grouped_rel, parse->havingQual))
+#endif
 		return;
 
 	/*

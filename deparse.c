@@ -1214,6 +1214,7 @@ jdbc_deparse_select_stmt_for_rel(StringInfo buf,
 	context.foreignrel = baserel;
 	context.params_list = params_list;
 	context.scanrel = IS_UPPER_REL(baserel) ? fpinfo->outerrel : baserel;
+	context.q_char = q_char;
 
 
 	jdbc_deparse_select_sql(buf, root, baserel, remote_conds,
@@ -1257,9 +1258,29 @@ jdbc_deparse_select_stmt_for_rel(StringInfo buf,
 		}
 	}
 
-	/* Add GROUP BY clause for a grouped relation */
+	/* Add GROUP BY and HAVING clauses for a grouped relation */
 	if (IS_UPPER_REL(baserel))
+	{
 		jdbc_append_group_by_clause(tlist, &context);
+		if (fpinfo->remote_conds)
+		{
+			ListCell   *lc;
+			bool		first = true;
+			int			nestlevel = jdbc_set_transmission_modes();
+
+			appendStringInfoString(buf, " HAVING ");
+			foreach(lc, fpinfo->remote_conds)
+			{
+				if (!first)
+					appendStringInfoString(buf, " AND ");
+				first = false;
+				appendStringInfoChar(buf, '(');
+				jdbc_deparse_expr(((RestrictInfo *) lfirst(lc))->clause, &context);
+				appendStringInfoChar(buf, ')');
+			}
+			jdbc_reset_transmission_modes(nestlevel);
+		}
+	}
 
 	/* Add LIMIT clause if necessary; ADS puts TOP after SELECT instead */
 	if (has_limit && jdbc_get_dialect(fpinfo->server) != JDBC_DIALECT_ADS)
