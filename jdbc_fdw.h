@@ -59,6 +59,9 @@ typedef struct jdbcFdwRelationInfo
 	List	   *remote_conds;
 	List	   *local_conds;
 
+	/* Remote WHERE expressions of the final scan plan (for direct modify) */
+	List	   *final_remote_exprs;
+
 	/* Bitmap of attr numbers we need to fetch from the remote server. */
 	Bitmapset  *attrs_used;
 
@@ -139,6 +142,13 @@ typedef enum JdbcDialect
 
 /* in deparse.c */
 extern bool jdbc_is_bindable_type(Oid type);
+extern bool jdbc_is_foreign_value_expr(PlannerInfo *root, RelOptInfo *baserel, Expr *expr);
+extern void jdbc_deparse_direct_modify_sql(StringInfo buf, PlannerInfo *root,
+										   Index rtindex, Relation rel,
+										   RelOptInfo *foreignrel, CmdType operation,
+										   List *targetlist, List *targetAttrs,
+										   List *remote_conds, List **params_list,
+										   int *num_set_params, char *q_char);
 extern bool jdbc_clause_has_params(Expr *expr, Relids relids);
 
 /* in option.c */

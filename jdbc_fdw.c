@@ -275,7 +275,18 @@ typedef struct
 } jdbc_ec_member_foreign_arg;
 
 static void jdbc_add_parameterized_paths(PlannerInfo *root, RelOptInfo *baserel);
+#if PG_VERSION_NUM >= 140000
+static bool jdbcPlanDirectModify(PlannerInfo *root, ModifyTable *plan,
+								 Index resultRelation, int subplan_index);
+static void jdbcBeginDirectModify(ForeignScanState *node, int eflags);
+static TupleTableSlot *jdbcIterateDirectModify(ForeignScanState *node);
+static void jdbcEndDirectModify(ForeignScanState *node);
+static void jdbcExplainDirectModify(ForeignScanState *node, ExplainState *es);
+#endif
 static void jdbc_bind_params_and_execute(ForeignScanState *node);
+static bool jdbc_bind_param_values(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID,
+								   List *param_exprs, ExprContext *econtext,
+								   int num_value_exprs);
 static bool jdbc_ec_member_matches_foreign(PlannerInfo *root, RelOptInfo *rel,
 										   EquivalenceClass *ec, EquivalenceMember *em,
 										   void *arg);
@@ -427,6 +438,13 @@ jdbc_fdw_handler(PG_FUNCTION_ARGS)
 	routine->ExecForeignDelete = jdbcExecForeignDelete;
 	routine->EndForeignModify = jdbcEndForeignModify;
 	routine->IsForeignRelUpdatable = jdbcIsForeignRelUpdatable;
+#if PG_VERSION_NUM >= 140000
+	routine->PlanDirectModify = jdbcPlanDirectModify;
+	routine->BeginDirectModify = jdbcBeginDirectModify;
+	routine->IterateDirectModify = jdbcIterateDirectModify;
+	routine->EndDirectModify = jdbcEndDirectModify;
+	routine->ExplainDirectModify = jdbcExplainDirectModify;
+#endif
 
 	/* Support functions for EXPLAIN */
 	routine->ExplainForeignScan = jdbcExplainForeignScan;
@@ -1066,6 +1084,9 @@ jdbcGetForeignPlan(PlannerInfo *root,
 		 * should recheck all the remote quals.
 		 */
 		fdw_recheck_quals = remote_exprs;
+
+		/* Remembered for jdbcPlanDirectModify */
+		fpinfo->final_remote_exprs = remote_exprs;
 	}
 	else
 	{
@@ -1514,6 +1535,86 @@ jdbcIterateForeignScan(ForeignScanState *node)
 }
 
 /*
+ * Evaluate parameter expressions and bind them to the prepared statement in
+ * placeholder order.  The first num_value_exprs expressions are values
+ * (UPDATE SET): a NULL is bound as NULL.  The rest are conditions: a NULL
+ * means no row can match (strict operators, see jdbc_param_clause_is_safe)
+ * and false is returned without binding further.  An array-valued
+ * expression is an IN list, bound element by element; a NULL element takes
+ * a non-NULL sibling's value.
+ */
+static bool
+jdbc_bind_param_values(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID,
+					   List *param_exprs, ExprContext *econtext,
+					   int num_value_exprs)
+{
+	MemoryContext oldcontext;
+	ListCell   *lc;
+	int			expr_index = 0;
+	int			bind_index = 0;
+	bool		ok = true;
+
+	oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+	foreach(lc, param_exprs)
+	{
+		ExprState  *expr_state = (ExprState *) lfirst(lc);
+		Oid			type = exprType((Node *) expr_state->expr);
+		Oid			elemtype = get_element_type(type);
+		bool		isnull;
+		Datum		value = ExecEvalExpr(expr_state, econtext, &isnull);
+
+		if (OidIsValid(elemtype))
+		{
+			Datum	   *elems;
+			bool	   *nulls;
+			int			nelems;
+			int16		elemlen;
+			bool		elembyval;
+			char		elemalign;
+			int			first_nonnull = -1;
+			int			i;
+
+			if (isnull)
+			{
+				ok = false;
+				break;
+			}
+			get_typlenbyvalalign(elemtype, &elemlen, &elembyval, &elemalign);
+			deconstruct_array(DatumGetArrayTypeP(value), elemtype, elemlen,
+							  elembyval, elemalign, &elems, &nulls, &nelems);
+			for (i = 0; i < nelems && first_nonnull < 0; i++)
+				if (!nulls[i])
+					first_nonnull = i;
+			if (first_nonnull < 0)
+			{
+				ok = false;
+				break;
+			}
+			for (i = 0; i < nelems; i++)
+			{
+				bool		elemnull = false;
+
+				jq_bind_sql_var(jdbcUtilsInfo, elemtype, bind_index++,
+								nulls[i] ? elems[first_nonnull] : elems[i],
+								&elemnull, resultSetID);
+			}
+		}
+		else
+		{
+			if (isnull && expr_index >= num_value_exprs)
+			{
+				ok = false;
+				break;
+			}
+			jq_bind_sql_var(jdbcUtilsInfo, type, bind_index++, value, &isnull, resultSetID);
+		}
+		expr_index++;
+	}
+	MemoryContextSwitchTo(oldcontext);
+	return ok;
+}
+
+/*
  * Evaluate the scan's parameter expressions, bind them to the prepared
  * statement in placeholder order, and execute it.
  */
@@ -1522,34 +1623,14 @@ jdbc_bind_params_and_execute(ForeignScanState *node)
 {
 	jdbcFdwScanState *fsstate = (jdbcFdwScanState *) node->fdw_state;
 	ExprContext *econtext = node->ss.ps.ps_ExprContext;
-	MemoryContext oldcontext;
-	ListCell   *lc;
-	int			i = 0;
 
 	/*
-	 * Parameters only appear as operands of strict operators in ANDed
-	 * clauses (jdbc_param_clause_is_safe), so a NULL one means no row can
-	 * match; don't send it, since the remote may compare NULLs differently.
+	 * Parameters only appear in conditions that a NULL can't satisfy
+	 * (jdbc_param_clause_is_safe), so a NULL one means no row can match;
+	 * don't send it, since the remote may compare NULLs differently.
 	 */
-	fsstate->null_param = false;
-	oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
-	foreach(lc, fsstate->param_exprs)
-	{
-		ExprState  *expr_state = (ExprState *) lfirst(lc);
-		bool		isnull;
-		Datum		value = ExecEvalExpr(expr_state, econtext, &isnull);
-
-		if (isnull)
-		{
-			fsstate->null_param = true;
-			break;
-		}
-		jq_bind_sql_var(fsstate->jdbcUtilsInfo, exprType((Node *) expr_state->expr),
-						i, value, &isnull, fsstate->resultSetID);
-		i++;
-	}
-	MemoryContextSwitchTo(oldcontext);
-
+	fsstate->null_param = !jdbc_bind_param_values(fsstate->jdbcUtilsInfo, fsstate->resultSetID,
+												  fsstate->param_exprs, econtext, 0);
 	if (!fsstate->null_param)
 		jq_exec_prepared_query(fsstate->jdbcUtilsInfo, fsstate->resultSetID);
 }
@@ -1692,12 +1773,12 @@ jdbcAddForeignUpdateTargets(
 		}
 	}
 
-	if (!has_key)
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-				 errmsg("no primary key column specified for foreign table"),
-				 errdetail("For UPDATE or DELETE, at least one foreign table column must be marked as primary key column."),
-				 errhint("Set the option \"%s\" on the columns that belong to the primary key.", "key")));
+	/*
+	 * Without key columns only a direct modify (the whole UPDATE/DELETE sent
+	 * as one statement) is possible; jdbcPlanForeignModify reports the error
+	 * when it isn't.
+	 */
+	(void) has_key;
 
 }
 
@@ -1849,6 +1930,13 @@ jdbcPlanForeignModify(PlannerInfo *root,
 			}
 		}
 	}
+
+	if ((operation == CMD_UPDATE || operation == CMD_DELETE) && condAttr == NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+				 errmsg("no primary key column specified for foreign table"),
+				 errdetail("For an UPDATE or DELETE that can't be sent as one remote statement, at least one foreign table column must be marked as primary key column."),
+				 errhint("Set the option \"%s\" on the columns that belong to the primary key.", "key")));
 
 	/*
 	 * Construct the SQL command string.
@@ -3762,3 +3850,252 @@ jdbc_error_callback(void *arg)
 {
 	jdbc_release_jdbc_utils_obj();
 }
+
+#if PG_VERSION_NUM >= 140000
+
+/*
+ * Direct modify: send a whole UPDATE or DELETE as one remote statement
+ * (ported from postgres_fdw).  Needed for set-based updates such as a claim
+ * ("UPDATE ... SET INPROCESS = ? WHERE ...") that must be one atomic remote
+ * statement, and for tables without key columns.
+ */
+
+/* fdw_private of a direct-modify ForeignScan */
+enum FdwDirectModifyPrivateIndex
+{
+	FdwDirectModifyPrivateUpdateSql,	/* SQL text */
+	FdwDirectModifyPrivateNumSetParams, /* parameters that belong to SET */
+	FdwDirectModifyPrivateSetProcessed	/* count rows into es_processed */
+};
+
+typedef struct jdbcFdwDirectModifyState
+{
+	JDBCUtilsInfo *jdbcUtilsInfo;
+	char	   *query;
+	int			num_set_params;
+	bool		set_processed;
+	List	   *param_exprs;
+	int			resultSetID;
+	bool		executed;
+} jdbcFdwDirectModifyState;
+
+/*
+ * The ForeignScan below the ModifyTable for the given result relation, if
+ * that's all there is (as postgres_fdw's find_modifytable_subplan).
+ */
+static ForeignScan *
+jdbc_find_modifytable_subplan(ModifyTable *plan, Index rtindex, int subplan_index)
+{
+	Plan	   *subplan = outerPlan(plan);
+
+	if (IsA(subplan, Append))
+	{
+		Append	   *appendplan = (Append *) subplan;
+
+		if (subplan_index < list_length(appendplan->appendplans))
+			subplan = (Plan *) list_nth(appendplan->appendplans, subplan_index);
+	}
+	else if (IsA(subplan, Result) && outerPlan(subplan) != NULL &&
+			 IsA(outerPlan(subplan), Append))
+	{
+		Append	   *appendplan = (Append *) outerPlan(subplan);
+
+		if (subplan_index < list_length(appendplan->appendplans))
+			subplan = (Plan *) list_nth(appendplan->appendplans, subplan_index);
+	}
+
+	if (IsA(subplan, ForeignScan))
+	{
+		ForeignScan *fscan = (ForeignScan *) subplan;
+
+#if PG_VERSION_NUM >= 160000
+		if (bms_is_member(rtindex, fscan->fs_base_relids))
+#else
+		if (bms_is_member(rtindex, fscan->fs_relids))
+#endif
+			return fscan;
+	}
+	return NULL;
+}
+
+static bool
+jdbcPlanDirectModify(PlannerInfo *root, ModifyTable *plan,
+					 Index resultRelation, int subplan_index)
+{
+	CmdType		operation = plan->operation;
+	RelOptInfo *foreignrel;
+	RangeTblEntry *rte;
+	jdbcFdwRelationInfo *fpinfo;
+	ForeignScan *fscan;
+	Relation	rel;
+	StringInfoData sql;
+	List	   *processed_tlist = NIL;
+	List	   *targetAttrs = NIL;
+	List	   *params_list = NIL;
+	int			num_set_params = 0;
+	JDBCUtilsInfo *jdbcUtilsInfo;
+
+	if (operation != CMD_UPDATE && operation != CMD_DELETE)
+		return false;
+	/* RETURNING would need the modified rows back; not supported */
+	if (plan->returningLists)
+		return false;
+
+	fscan = jdbc_find_modifytable_subplan(plan, resultRelation, subplan_index);
+	if (fscan == NULL || fscan->scan.scanrelid == 0)
+		return false;
+	/* every condition must be evaluated remotely */
+	if (fscan->scan.plan.qual != NIL)
+		return false;
+
+	foreignrel = root->simple_rel_array[resultRelation];
+	rte = root->simple_rte_array[resultRelation];
+	fpinfo = (jdbcFdwRelationInfo *) foreignrel->fdw_private;
+
+	if (operation == CMD_UPDATE)
+	{
+		ListCell   *lc;
+		ListCell   *lc2;
+
+		get_translated_update_targetlist(root, resultRelation,
+										 &processed_tlist, &targetAttrs);
+		forboth(lc, processed_tlist, lc2, targetAttrs)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+			if (lfirst_int(lc2) <= InvalidAttrNumber)
+				return false;
+			if (!jdbc_is_foreign_value_expr(root, foreignrel, (Expr *) tle->expr))
+				return false;
+			if (exprType((Node *) tle->expr) != InvalidOid &&
+				jdbc_clause_has_params((Expr *) tle->expr, foreignrel->relids) &&
+				!jdbc_is_bindable_type(exprType((Node *) tle->expr)))
+				return false;
+		}
+	}
+
+	jdbcUtilsInfo = jdbc_get_jdbc_utils_obj(fpinfo->server, fpinfo->user, false);
+	rel = table_open(rte->relid, NoLock);
+	initStringInfo(&sql);
+	jdbc_deparse_direct_modify_sql(&sql, root, resultRelation, rel, foreignrel,
+								   operation, processed_tlist, targetAttrs,
+								   fpinfo->final_remote_exprs, &params_list,
+								   &num_set_params, jdbcUtilsInfo->q_char);
+	table_close(rel, NoLock);
+
+	fscan->operation = operation;
+#if PG_VERSION_NUM >= 160000
+	fscan->resultRelation = resultRelation;
+#endif
+	fscan->fdw_exprs = params_list;
+	fscan->fdw_private = list_make3(makeString(sql.data),
+									makeInteger(num_set_params),
+									makeInteger(plan->canSetTag ? 1 : 0));
+	return true;
+}
+
+static void
+jdbcBeginDirectModify(ForeignScanState *node, int eflags)
+{
+	ForeignScan *fsplan = (ForeignScan *) node->ss.ps.plan;
+	EState	   *estate = node->ss.ps.state;
+	jdbcFdwDirectModifyState *dmstate;
+	RangeTblEntry *rte;
+	ForeignTable *table;
+	ForeignServer *server;
+	UserMapping *user;
+	Oid			userid;
+	Index		rtindex;
+	ErrorContextCallback *errcallback;
+
+	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
+		return;
+
+	errcallback = jdbc_register_error_callback();
+	dmstate = (jdbcFdwDirectModifyState *) palloc0(sizeof(jdbcFdwDirectModifyState));
+	node->fdw_state = (void *) dmstate;
+
+#if PG_VERSION_NUM >= 160000
+	rtindex = fsplan->resultRelation;
+	userid = OidIsValid(fsplan->checkAsUser) ? fsplan->checkAsUser : GetUserId();
+#else
+	rtindex = node->resultRelInfo->ri_RangeTableIndex;
+#endif
+	rte = exec_rt_fetch(rtindex, estate);
+#if PG_VERSION_NUM < 160000
+	userid = rte->checkAsUser ? rte->checkAsUser : GetUserId();
+#endif
+	table = GetForeignTable(rte->relid);
+	server = GetForeignServer(table->serverid);
+	user = GetUserMapping(userid, server->serverid);
+	dmstate->jdbcUtilsInfo = jdbc_get_jdbc_utils_obj(server, user, false);
+
+	dmstate->query = strVal(list_nth(fsplan->fdw_private, FdwDirectModifyPrivateUpdateSql));
+	dmstate->num_set_params = intVal(list_nth(fsplan->fdw_private, FdwDirectModifyPrivateNumSetParams));
+	dmstate->set_processed = intVal(list_nth(fsplan->fdw_private, FdwDirectModifyPrivateSetProcessed)) != 0;
+	dmstate->param_exprs = ExecInitExprList(fsplan->fdw_exprs, (PlanState *) node);
+
+	(void) jq_prepare(dmstate->jdbcUtilsInfo, dmstate->query, NULL, &dmstate->resultSetID);
+	jdbc_remove_error_callback(errcallback);
+}
+
+static TupleTableSlot *
+jdbcIterateDirectModify(ForeignScanState *node)
+{
+	jdbcFdwDirectModifyState *dmstate = (jdbcFdwDirectModifyState *) node->fdw_state;
+	EState	   *estate = node->ss.ps.state;
+	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
+	ExprContext *econtext = node->ss.ps.ps_ExprContext;
+	ErrorContextCallback *errcallback;
+	bool		null_condition;
+	int			affected = 0;
+
+	if (dmstate->executed)
+		return ExecClearTuple(slot);
+	dmstate->executed = true;
+	errcallback = jdbc_register_error_callback();
+
+	/*
+	 * Bind the parameters.  A NULL in a WHERE parameter matches no row, so
+	 * nothing is sent; a NULL SET value is stored as NULL.
+	 */
+	null_condition = !jdbc_bind_param_values(dmstate->jdbcUtilsInfo, dmstate->resultSetID,
+											 dmstate->param_exprs, econtext,
+											 dmstate->num_set_params);
+
+	if (!null_condition)
+	{
+		(void) jq_exec_prepared(dmstate->jdbcUtilsInfo, NULL, NULL, 0, dmstate->resultSetID);
+		affected = jq_get_affected_rows(dmstate->jdbcUtilsInfo, dmstate->resultSetID);
+	}
+	if (dmstate->set_processed)
+		estate->es_processed += affected;
+
+	jdbc_remove_error_callback(errcallback);
+	return ExecClearTuple(slot);
+}
+
+static void
+jdbcEndDirectModify(ForeignScanState *node)
+{
+	jdbcFdwDirectModifyState *dmstate = (jdbcFdwDirectModifyState *) node->fdw_state;
+
+	if (dmstate == NULL)
+		return;
+	if (jdbc_utils_obj_is_live(dmstate->jdbcUtilsInfo))
+		jq_release_resultset_id(dmstate->jdbcUtilsInfo, dmstate->resultSetID);
+	jdbc_release_jdbc_utils_obj();
+}
+
+static void
+jdbcExplainDirectModify(ForeignScanState *node, ExplainState *es)
+{
+	ForeignScan *fsplan = (ForeignScan *) node->ss.ps.plan;
+
+	if (es->verbose)
+		ExplainPropertyText("Remote SQL",
+							strVal(list_nth(fsplan->fdw_private, FdwDirectModifyPrivateUpdateSql)),
+							es);
+}
+
+#endif							/* PG_VERSION_NUM >= 140000 */

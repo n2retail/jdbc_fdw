@@ -2003,3 +2003,25 @@ jq_exec_prepared_query(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID)
 	(*Jenv)->CallVoidMethod(Jenv, JDBCUtilsObject, idExecPreparedQuery, resultSetID);
 	jq_get_exception();
 }
+
+/*
+ * jq_get_affected_rows
+ *		Rows changed by the last execution of a prepared statement.
+ */
+int
+jq_get_affected_rows(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID)
+{
+	jmethodID	idGetNumberOfAffectedRows;
+	jclass		JDBCUtilsClass;
+	jobject		JDBCUtilsObject;
+	int			rows;
+
+	jq_get_JDBCUtils(jdbcUtilsInfo, &JDBCUtilsClass, &JDBCUtilsObject);
+	idGetNumberOfAffectedRows = (*Jenv)->GetMethodID(Jenv, JDBCUtilsClass, "getNumberOfAffectedRows", "(I)I");
+	if (idGetNumberOfAffectedRows == NULL)
+		ereport(ERROR, (errmsg("Failed to find the JDBCUtils.getNumberOfAffectedRows method!")));
+	jq_exception_clear();
+	rows = (int) (*Jenv)->CallIntMethod(Jenv, JDBCUtilsObject, idGetNumberOfAffectedRows, resultSetID);
+	jq_get_exception();
+	return rows;
+}

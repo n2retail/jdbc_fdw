@@ -157,6 +157,8 @@ static void jdbc_append_limit_clause(deparse_expr_cxt *context);
 static void jdbc_append_group_by_clause(List *tlist, deparse_expr_cxt *context);
 static void jdbc_deparse_param_placeholder(Expr *node, deparse_expr_cxt *context);
 static bool jdbc_param_clause_is_safe(Expr *expr, Relids relids);
+static Node *jdbc_strip_array_relabel(Node *node);
+static bool jdbc_is_relabel_only_array_coerce(ArrayCoerceExpr *ac);
 static void jdbc_append_top_clause(StringInfo buf, PlannerInfo *root);
 static void jdbc_deparse_array_expr(ArrayExpr *node, deparse_expr_cxt *context);
 static void jdbc_append_function_name(Oid funcid, deparse_expr_cxt *context);
@@ -365,6 +367,11 @@ jdbc_is_datetime_type(Oid type)
 	return type == DATEOID || type == TIMESTAMPOID;
 }
 
+/*
+ * ADS compares strings byte-wise, so a C/POSIX collation on a constant or
+ * parameter (e.g. one PostgreSQL folded from a "C" column's equivalence
+ * class) asks for exactly what ADS does.
+ */
 static bool
 jdbc_is_bytewise_collation(Oid collid)
 {
@@ -462,6 +469,30 @@ jdbc_ads_operator_ok(OpExpr *oe)
 	if (nargs == 2 && (strcmp(name, "~~") == 0 || strcmp(name, "!~~") == 0))
 		return jdbc_is_string_type(ltype) && jdbc_is_string_type(rtype);
 	return false;
+}
+
+/*
+ * Returns true if a value expression (the new value of an UPDATE SET) is
+ * safe to evaluate on the foreign server.  Unlike a condition, it may be a
+ * bare parameter, and a NULL one is simply stored.
+ */
+bool
+jdbc_is_foreign_value_expr(PlannerInfo *root, RelOptInfo *baserel, Expr *expr)
+{
+	foreign_glob_cxt glob_cxt;
+	foreign_loc_cxt loc_cxt;
+
+	glob_cxt.root = root;
+	glob_cxt.foreignrel = baserel;
+	glob_cxt.ads = jdbc_rel_is_ads(baserel);
+	loc_cxt.collation = InvalidOid;
+	loc_cxt.state = FDW_COLLATE_NONE;
+	if (!jdbc_foreign_expr_walker((Node *) expr, &glob_cxt, &loc_cxt))
+		return false;
+	/* the value must not carry a collation the remote can't reproduce */
+	if (loc_cxt.state == FDW_COLLATE_UNSAFE)
+		return false;
+	return !contain_mutable_functions((Node *) expr);
 }
 
 /*
@@ -658,7 +689,8 @@ jdbc_foreign_expr_walker(Node *node,
 				 * either way, it's unsafe to send to the remote.
 				 */
 				if (c->constcollid != InvalidOid &&
-					c->constcollid != DEFAULT_COLLATION_OID)
+					c->constcollid != DEFAULT_COLLATION_OID &&
+					!(glob_cxt->ads && jdbc_is_bytewise_collation(c->constcollid)))
 					return false;
 
 				/*
@@ -676,7 +708,8 @@ jdbc_foreign_expr_walker(Node *node,
 				if (!jdbc_is_bindable_type(p->paramtype))
 					return false;
 				if (p->paramcollid != InvalidOid &&
-					p->paramcollid != DEFAULT_COLLATION_OID)
+					p->paramcollid != DEFAULT_COLLATION_OID &&
+					!(glob_cxt->ads && jdbc_is_bytewise_collation(p->paramcollid)))
 					return false;
 				collation = InvalidOid;
 				state = FDW_COLLATE_NONE;
@@ -771,8 +804,15 @@ jdbc_foreign_expr_walker(Node *node,
 
 				/*
 				 * If function's input collation is not derived from a foreign
-				 * Var, it can't be sent to remote.
+				 * Var, it can't be sent to remote.  An ADS implicit cast is
+				 * deparsed as its argument alone, so it applies no collation.
 				 */
+				if (glob_cxt->ads && fe->funcformat == COERCE_IMPLICIT_CAST)
+				{
+					collation = InvalidOid;
+					state = FDW_COLLATE_NONE;
+					break;
+				}
 				if (fe->inputcollid == InvalidOid)
 					 /* OK, inputs are all noncollatable */ ;
 				else if (inner_cxt.state != FDW_COLLATE_SAFE ||
@@ -910,6 +950,8 @@ jdbc_foreign_expr_walker(Node *node,
 					state = FDW_COLLATE_SAFE;
 				else if (collation == DEFAULT_COLLATION_OID)
 					state = FDW_COLLATE_NONE;	/* as postgres_fdw */
+				else if (glob_cxt->ads && jdbc_is_bytewise_collation(collation))
+					state = FDW_COLLATE_NONE;	/* ADS compares byte-wise */
 				else
 					state = FDW_COLLATE_UNSAFE;
 			}
@@ -955,6 +997,19 @@ jdbc_foreign_expr_walker(Node *node,
 				state = FDW_COLLATE_NONE;
 			}
 			break;
+		case T_ArrayCoerceExpr:
+			{
+				ArrayCoerceExpr *ac = (ArrayCoerceExpr *) node;
+
+				/* only a per-element relabel, which deparse looks through */
+				if (!jdbc_is_relabel_only_array_coerce(ac))
+					return false;
+				if (!jdbc_foreign_expr_walker((Node *) ac->arg, glob_cxt, &inner_cxt))
+					return false;
+				collation = inner_cxt.collation;
+				state = inner_cxt.state;
+			}
+			break;
 		case T_ArrayExpr:
 			{
 				ArrayExpr  *a = (ArrayExpr *) node;
@@ -976,6 +1031,10 @@ jdbc_foreign_expr_walker(Node *node,
 				else if (inner_cxt.state == FDW_COLLATE_SAFE &&
 						 collation == inner_cxt.collation)
 					state = FDW_COLLATE_SAFE;
+				else if (collation == DEFAULT_COLLATION_OID)
+					state = FDW_COLLATE_NONE;	/* as postgres_fdw */
+				else if (glob_cxt->ads && jdbc_is_bytewise_collation(collation))
+					state = FDW_COLLATE_NONE;	/* ADS compares byte-wise */
 				else
 					state = FDW_COLLATE_UNSAFE;
 			}
@@ -2083,6 +2142,36 @@ jdbc_deparse_param_placeholder(Expr *node, deparse_expr_cxt *context)
 }
 
 /*
+ * Look through binary-compatible relabeling of an array, such as
+ * ARRAY[$1, $2]::text[] for varchar elements: a RelabelType, or an
+ * ArrayCoerceExpr whose per-element expression is only a relabel.
+ */
+static bool
+jdbc_is_relabel_only_array_coerce(ArrayCoerceExpr *ac)
+{
+	Node	   *elem = (Node *) ac->elemexpr;
+
+	while (elem && IsA(elem, RelabelType))
+		elem = (Node *) ((RelabelType *) elem)->arg;
+	return elem && IsA(elem, CaseTestExpr);
+}
+
+static Node *
+jdbc_strip_array_relabel(Node *node)
+{
+	for (;;)
+	{
+		if (IsA(node, RelabelType))
+			node = (Node *) ((RelabelType *) node)->arg;
+		else if (IsA(node, ArrayCoerceExpr) &&
+				 jdbc_is_relabel_only_array_coerce((ArrayCoerceExpr *) node))
+			node = (Node *) ((ArrayCoerceExpr *) node)->arg;
+		else
+			return node;
+	}
+}
+
+/*
  * Is node a value sent as a parameter: a Param or a Var of another relation,
  * possibly under binary-compatible relabeling?
  */
@@ -2135,6 +2224,36 @@ jdbc_param_clause_is_safe(Expr *expr, Relids relids)
 
 	if (!jdbc_contains_param_leaf_walker((Node *) expr, relids))
 		return true;
+
+	/*
+	 * x IN (?, ?, ...): the list's elements may be parameters or constants.
+	 * A NULL element can't make the row match, so it is bound as a copy of a
+	 * non-NULL sibling; an all-NULL list matches nothing.
+	 */
+	if (IsA(expr, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) expr;
+		Node	   *array = lsecond(saop->args);
+		char	   *opname = get_opname(saop->opno);
+
+		/* ARRAY[$1, $2]::text[] for varchar parameters */
+		array = jdbc_strip_array_relabel(array);
+
+		if (!saop->useOr || opname == NULL || strcmp(opname, "=") != 0 ||
+			jdbc_contains_param_leaf_walker(linitial(saop->args), relids) ||
+			!IsA(array, ArrayExpr) ||
+			!jdbc_is_bindable_type(((ArrayExpr *) array)->element_typeid))
+			return false;
+		foreach(lc, ((ArrayExpr *) array)->elements)
+		{
+			Node	   *elem = (Node *) lfirst(lc);
+
+			if (!IsA(elem, Const) && !jdbc_is_param_leaf(elem, relids))
+				return false;
+		}
+		return true;
+	}
+
 	if (!IsA(expr, OpExpr))
 		return false;
 	op = (OpExpr *) expr;
@@ -2574,6 +2693,8 @@ jdbc_deparse_scalar_array_op_expr(ScalarArrayOpExpr *node, deparse_expr_cxt *con
 	/* Get left and right argument for deparsing */
 	arg1 = linitial(node->args);
 	arg2 = lsecond(node->args);
+	/* ARRAY[...]::text[] is deparsed as its elements */
+	arg2 = (Expr *) jdbc_strip_array_relabel((Node *) arg2);
 
 	if (useIn)
 	{
@@ -2690,6 +2811,23 @@ jdbc_deparse_scalar_array_op_expr(ScalarArrayOpExpr *node, deparse_expr_cxt *con
 			{
 				bool		first = true;
 				ListCell   *lc;
+
+				/*
+				 * An IN list holding parameters is sent as one parameter
+				 * per element; the whole ArrayExpr becomes a single fdw_expr,
+				 * evaluated and bound element by element at execution.
+				 */
+				if (useIn && strcmp(opname, "=") == 0 && context->params_list &&
+					jdbc_contains_param_leaf_walker((Node *) arg2, context->scanrel->relids))
+				{
+					foreach(lc, ((ArrayExpr *) arg2)->elements)
+					{
+						appendStringInfoString(buf, first ? "?" : ", ?");
+						first = false;
+					}
+					*context->params_list = lappend(*context->params_list, arg2);
+					break;
+				}
 
 				foreach(lc, ((ArrayExpr *) arg2)->elements)
 				{
@@ -2988,3 +3126,68 @@ jdbc_func_exist_in_list(char *funcname, const char **funclist)
 	return false;
 }
 
+
+/*
+ * Deparse a remote UPDATE or DELETE that does the whole modification in one
+ * statement ("direct modify", as in postgres_fdw).  SET values and WHERE
+ * conditions may hold parameters ("?"), collected in *params_list; the
+ * first *num_set_params of them belong to SET.
+ */
+void
+jdbc_deparse_direct_modify_sql(StringInfo buf, PlannerInfo *root,
+							   Index rtindex, Relation rel,
+							   RelOptInfo *foreignrel, CmdType operation,
+							   List *targetlist, List *targetAttrs,
+							   List *remote_conds, List **params_list,
+							   int *num_set_params, char *q_char)
+{
+	deparse_expr_cxt context;
+	ListCell   *lc;
+	ListCell   *lc2;
+	bool		first;
+	int			nestlevel;
+
+	context.root = root;
+	context.foreignrel = foreignrel;
+	context.scanrel = foreignrel;
+	context.buf = buf;
+	context.params_list = params_list;
+	context.q_char = q_char;
+	*params_list = NIL;
+
+	nestlevel = jdbc_set_transmission_modes();
+
+	appendStringInfoString(buf, operation == CMD_UPDATE ? "UPDATE " : "DELETE FROM ");
+	jdbc_deparse_relation(buf, rel, q_char);
+
+	if (operation == CMD_UPDATE)
+	{
+		appendStringInfoString(buf, " SET ");
+		first = true;
+		forboth(lc, targetlist, lc2, targetAttrs)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lc);
+			int			attnum = lfirst_int(lc2);
+
+			if (!first)
+				appendStringInfoString(buf, ", ");
+			first = false;
+			jdbc_deparse_column_ref(buf, rtindex, attnum, root, false, q_char);
+			appendStringInfoString(buf, " = ");
+			jdbc_deparse_expr((Expr *) tle->expr, &context);
+		}
+	}
+	*num_set_params = list_length(*params_list);
+
+	first = true;
+	foreach(lc, remote_conds)
+	{
+		appendStringInfoString(buf, first ? " WHERE " : " AND ");
+		first = false;
+		appendStringInfoChar(buf, '(');
+		jdbc_deparse_expr((Expr *) lfirst(lc), &context);
+		appendStringInfoChar(buf, ')');
+	}
+
+	jdbc_reset_transmission_modes(nestlevel);
+}
