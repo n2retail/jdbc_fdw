@@ -73,6 +73,7 @@ typedef struct foreign_glob_cxt
 	RelOptInfo *foreignrel;		/* the foreign relation we are planning for */
 	Relids		relids;			/* relids of base relations in the underlying
 								 * scan */
+	bool		ads;			/* remote is Advantage: apply its allowlist */
 } foreign_glob_cxt;
 
 /*
@@ -133,6 +134,8 @@ static void jdbc_deparse_column_ref(StringInfo buf, int varno, int varattno,
 static void jdbc_deparse_aggref(Aggref *node, deparse_expr_cxt *context);
 static void jdbc_deparse_relation(StringInfo buf, Relation rel, char *q_char);
 static void jdbc_deparse_string_literal(StringInfo buf, const char *val);
+static void jdbc_deparse_plain_string_literal(StringInfo buf, const char *val);
+static bool jdbc_rel_is_ads(RelOptInfo *rel);
 static void jdbc_deparse_expr(Expr *expr, deparse_expr_cxt *context);
 static void jdbc_deparse_var(Var *node, deparse_expr_cxt *context);
 static void jdbc_deparse_const(Const *node, deparse_expr_cxt *context);
@@ -298,6 +301,141 @@ jdbc_append_top_clause(StringInfo buf, PlannerInfo *root)
 }
 
 /*
+ * Advantage Database Server allowlist.
+ *
+ * Only constructs whose ADS result was checked against PostgreSQL's are sent;
+ * everything else is evaluated locally.  ADS compares strings byte-wise and
+ * ignores trailing spaces (CHAR fields come back trimmed, so equality and
+ * LIKE agree), and treats blank CHAR and logical fields as NULL only in
+ * IS NULL tests.
+ */
+static bool
+jdbc_rel_is_ads(RelOptInfo *rel)
+{
+	jdbcFdwRelationInfo *fpinfo = (jdbcFdwRelationInfo *) rel->fdw_private;
+
+	return fpinfo && fpinfo->server && jdbc_get_dialect(fpinfo->server) == JDBC_DIALECT_ADS;
+}
+
+static bool
+jdbc_is_string_type(Oid type)
+{
+	return type == TEXTOID || type == VARCHAROID || type == BPCHAROID;
+}
+
+static bool
+jdbc_is_number_type(Oid type)
+{
+	return type == INT2OID || type == INT4OID || type == INT8OID ||
+		type == NUMERICOID || type == FLOAT4OID || type == FLOAT8OID;
+}
+
+static bool
+jdbc_is_datetime_type(Oid type)
+{
+	return type == DATEOID || type == TIMESTAMPOID;
+}
+
+static bool
+jdbc_is_bytewise_collation(Oid collid)
+{
+	char	   *name;
+
+	if (collid == C_COLLATION_OID)
+		return true;
+	/* "POSIX" sorts by byte value too */
+	name = OidIsValid(collid) ? get_collation_name(collid) : NULL;
+	return name != NULL && strcmp(name, "POSIX") == 0;
+}
+
+/*
+ * ADS name of a function call that may be sent, or NULL.  round(numeric)
+ * becomes ROUND(x, 0), flagged in *add_zero_scale.
+ */
+static const char *
+jdbc_ads_function_name(FuncExpr *fe, bool *add_zero_scale)
+{
+	char	   *name = get_func_name(fe->funcid);
+	int			nargs = list_length(fe->args);
+	Oid			type1 = nargs > 0 ? exprType(linitial(fe->args)) : InvalidOid;
+
+	*add_zero_scale = false;
+	if (name == NULL || fe->funcformat != COERCE_EXPLICIT_CALL)
+		return NULL;
+	if (nargs == 1 && jdbc_is_string_type(type1))
+	{
+		if (strcmp(name, "upper") == 0)
+			return "UPPER";
+		if (strcmp(name, "lower") == 0)
+			return "LOWER";
+		if (strcmp(name, "btrim") == 0)
+			return "TRIM";
+		if (strcmp(name, "ltrim") == 0)
+			return "LTRIM";
+		if (strcmp(name, "rtrim") == 0)
+			return "RTRIM";
+	}
+	if (nargs == 1 && jdbc_is_number_type(type1))
+	{
+		if (strcmp(name, "abs") == 0)
+			return "ABS";
+		if (strcmp(name, "floor") == 0)
+			return "FLOOR";
+		if (strcmp(name, "ceil") == 0 || strcmp(name, "ceiling") == 0)
+			return "CEILING";
+	}
+	/* numeric round is half away from zero, as in ADS; float round is not */
+	if (strcmp(name, "round") == 0 && type1 == NUMERICOID)
+	{
+		if (nargs == 1)
+		{
+			*add_zero_scale = true;
+			return "ROUND";
+		}
+		if (nargs == 2 && exprType(lsecond(fe->args)) == INT4OID)
+			return "ROUND";
+	}
+	return NULL;
+}
+
+static bool
+jdbc_ads_operator_ok(OpExpr *oe)
+{
+	char	   *name = get_opname(oe->opno);
+	int			nargs = list_length(oe->args);
+	Oid			ltype = exprType(linitial(oe->args));
+	Oid			rtype = exprType(llast(oe->args));
+
+	if (name == NULL)
+		return false;
+
+	if (nargs == 2 &&
+		(strcmp(name, "=") == 0 || strcmp(name, "<>") == 0 ||
+		 strcmp(name, "<") == 0 || strcmp(name, ">") == 0 ||
+		 strcmp(name, "<=") == 0 || strcmp(name, ">=") == 0))
+	{
+		bool		equality = name[0] == '=' || strcmp(name, "<>") == 0;
+
+		if (jdbc_is_string_type(ltype) && jdbc_is_string_type(rtype))
+			return equality || jdbc_is_bytewise_collation(oe->inputcollid);
+		if (jdbc_is_number_type(ltype) && jdbc_is_number_type(rtype))
+			return true;
+		if (jdbc_is_datetime_type(ltype) && ltype == rtype)
+			return true;
+		if (ltype == BOOLOID && rtype == BOOLOID)
+			return equality;
+		return false;
+	}
+	if (strcmp(name, "+") == 0 || strcmp(name, "-") == 0 ||
+		strcmp(name, "*") == 0 || strcmp(name, "/") == 0)
+		return jdbc_is_number_type(ltype) && jdbc_is_number_type(rtype) &&
+			jdbc_is_number_type(oe->opresulttype);
+	if (nargs == 2 && (strcmp(name, "~~") == 0 || strcmp(name, "!~~") == 0))
+		return jdbc_is_string_type(ltype) && jdbc_is_string_type(rtype);
+	return false;
+}
+
+/*
  * Returns true if given expr is safe to evaluate on the foreign server.
  */
 bool
@@ -314,6 +452,7 @@ jdbc_is_foreign_expr(PlannerInfo *root,
 	 */
 	glob_cxt.root = root;
 	glob_cxt.foreignrel = baserel;
+	glob_cxt.ads = jdbc_rel_is_ads(baserel);
 	loc_cxt.collation = InvalidOid;
 	loc_cxt.state = FDW_COLLATE_NONE;
 	if (!jdbc_foreign_expr_walker((Node *) expr, &glob_cxt, &loc_cxt))
@@ -577,6 +716,23 @@ jdbc_foreign_expr_walker(Node *node,
 				if (!jdbc_is_builtin(fe->funcid))
 					return false;
 
+				if (glob_cxt->ads)
+				{
+					bool		add_zero_scale;
+
+					if (fe->funcformat == COERCE_IMPLICIT_CAST)
+					{
+						/* deparsed as its argument: keep within one type family */
+						Oid			argtype = exprType(linitial(fe->args));
+
+						if (!((jdbc_is_string_type(argtype) && jdbc_is_string_type(fe->funcresulttype)) ||
+							  (jdbc_is_number_type(argtype) && jdbc_is_number_type(fe->funcresulttype))))
+							return false;
+					}
+					else if (jdbc_ads_function_name(fe, &add_zero_scale) == NULL)
+						return false;
+				}
+
 				/*
 				 * Recurse to input subexpressions.
 				 */
@@ -623,6 +779,11 @@ jdbc_foreign_expr_walker(Node *node,
 				if (!jdbc_is_builtin(oe->opno))
 					return false;
 
+				/* ADS has no IS DISTINCT FROM */
+				if (glob_cxt->ads &&
+					(IsA(node, DistinctExpr) || !jdbc_ads_operator_ok(oe)))
+					return false;
+
 				/*
 				 * Recurse to input subexpressions.
 				 */
@@ -660,6 +821,20 @@ jdbc_foreign_expr_walker(Node *node,
 				 */
 				if (!jdbc_is_builtin(oe->opno))
 					return false;
+
+				/* ADS: only IN / NOT IN over strings, numbers and dates */
+				if (glob_cxt->ads)
+				{
+					char	   *opname = get_opname(oe->opno);
+					Oid			ltype = exprType(linitial(oe->args));
+
+					if (opname == NULL ||
+						!((strcmp(opname, "=") == 0 && oe->useOr) ||
+						  (strcmp(opname, "<>") == 0 && !oe->useOr)) ||
+						!(jdbc_is_string_type(ltype) || jdbc_is_number_type(ltype) ||
+						  jdbc_is_datetime_type(ltype)))
+						return false;
+				}
 
 				/*
 				 * Recurse to input subexpressions.
@@ -729,6 +904,15 @@ jdbc_foreign_expr_walker(Node *node,
 		case T_NullTest:
 			{
 				NullTest   *nt = (NullTest *) node;
+
+				/*
+				 * ADS's IS NULL is true for blank CHAR and logical fields,
+				 * which arrive here as '' and false, and for numeric fields
+				 * holding 0 as well as blank ones; only dates agree.
+				 */
+				if (glob_cxt->ads &&
+					(nt->argisrow || !jdbc_is_datetime_type(exprType((Node *) nt->arg))))
+					return false;
 
 				/*
 				 * Recurse to input subexpressions.
@@ -812,6 +996,28 @@ jdbc_foreign_expr_walker(Node *node,
 				/* Only function exist in JdbcSupportedBuiltinAggFunction can be passed to JDBC */
 				if (!jdbc_func_exist_in_list(opername, JdbcSupportedBuiltinAggFunction))
 					return false;
+
+				/*
+				 * ADS: count/sum/avg/min/max only.  min/max of strings follow
+				 * ADS's byte-wise order, so need a bytewise collation; avg
+				 * only of non-integers, whose result type ADS keeps.
+				 */
+				if (glob_cxt->ads)
+				{
+					Oid			argtype = agg->aggargtypes ? linitial_oid(agg->aggargtypes) : InvalidOid;
+
+					if (strcmp(opername, "count") != 0 && strcmp(opername, "sum") != 0 &&
+						strcmp(opername, "avg") != 0 && strcmp(opername, "min") != 0 &&
+						strcmp(opername, "max") != 0)
+						return false;
+					if ((strcmp(opername, "min") == 0 || strcmp(opername, "max") == 0) &&
+						OidIsValid(agg->inputcollid) &&
+						!jdbc_is_bytewise_collation(agg->inputcollid))
+						return false;
+					if (strcmp(opername, "avg") == 0 &&
+						!(argtype == NUMERICOID || argtype == FLOAT4OID || argtype == FLOAT8OID))
+						return false;
+				}
 
 				/* Not safe to pushdown when not in grouping context */
 				if (glob_cxt->foreignrel->reloptkind != RELOPT_UPPER_REL)
@@ -1690,6 +1896,25 @@ jdbc_deparse_string_literal(StringInfo buf, const char *val)
 }
 
 /*
+ * Append a string literal for servers without escape-string syntax (ADS):
+ * only quotes are doubled, backslashes are literal.
+ */
+static void
+jdbc_deparse_plain_string_literal(StringInfo buf, const char *val)
+{
+	const char *valptr;
+
+	appendStringInfoChar(buf, '\'');
+	for (valptr = val; *valptr; valptr++)
+	{
+		if (*valptr == '\'')
+			appendStringInfoChar(buf, '\'');
+		appendStringInfoChar(buf, *valptr);
+	}
+	appendStringInfoChar(buf, '\'');
+}
+
+/*
  * Deparse given expression into context->buf.
  *
  * This function must support all the same node types that
@@ -1956,7 +2181,10 @@ jdbc_deparse_const(Const *node, deparse_expr_cxt *context)
 				appendStringInfoString(buf, "false");
 			break;
 		default:
-			jdbc_deparse_string_literal(buf, extval);
+			if (jdbc_rel_is_ads(context->foreignrel))
+				jdbc_deparse_plain_string_literal(buf, extval);
+			else
+				jdbc_deparse_string_literal(buf, extval);
 			break;
 	}
 
@@ -2056,6 +2284,27 @@ jdbc_deparse_func_expr(FuncExpr *node, deparse_expr_cxt *context)
 	if (node->funcformat == COERCE_IMPLICIT_CAST)
 	{
 		jdbc_deparse_expr((Expr *) linitial(node->args), context);
+		return;
+	}
+
+	/* ADS: the allowlisted function under its ADS name */
+	if (jdbc_rel_is_ads(context->foreignrel))
+	{
+		bool		add_zero_scale;
+		const char *ads_name = jdbc_ads_function_name(node, &add_zero_scale);
+
+		if (ads_name == NULL)
+			elog(ERROR, "function %u is not shippable to ADS", node->funcid);
+		appendStringInfo(buf, "%s(", ads_name);
+		first = true;
+		foreach(arg, node->args)
+		{
+			if (!first)
+				appendStringInfoString(buf, ", ");
+			jdbc_deparse_expr((Expr *) lfirst(arg), context);
+			first = false;
+		}
+		appendStringInfoString(buf, add_zero_scale ? ", 0)" : ")");
 		return;
 	}
 
@@ -2159,6 +2408,15 @@ jdbc_deparse_op_expr(OpExpr *node, deparse_expr_cxt *context)
 #if PG_VERSION_NUM < 140000
 	}
 #endif
+
+	/*
+	 * PostgreSQL's LIKE escapes with backslash by default; ADS has no
+	 * default escape character.
+	 */
+	if (jdbc_rel_is_ads(context->foreignrel) &&
+		(strcmp(NameStr(form->oprname), "~~") == 0 ||
+		 strcmp(NameStr(form->oprname), "!~~") == 0))
+		appendStringInfoString(buf, " ESCAPE '\\'");
 
 	appendStringInfoChar(buf, ')');
 
