@@ -154,6 +154,7 @@ static void jdbc_deparse_relabel_type(RelabelType *node, deparse_expr_cxt *conte
 static void jdbc_deparse_bool_expr(BoolExpr *node, deparse_expr_cxt *context);
 static void jdbc_deparse_null_test(NullTest *node, deparse_expr_cxt *context);
 static void jdbc_append_limit_clause(deparse_expr_cxt *context);
+static void jdbc_append_group_by_clause(List *tlist, deparse_expr_cxt *context);
 static void jdbc_deparse_param_placeholder(Expr *node, deparse_expr_cxt *context);
 static bool jdbc_param_clause_is_safe(Expr *expr, Relids relids);
 static void jdbc_append_top_clause(StringInfo buf, PlannerInfo *root);
@@ -249,6 +250,34 @@ jdbc_classify_conditions(PlannerInfo *root,
 			*remote_conds = lappend(*remote_conds, ri);
 		else
 			*local_conds = lappend(*local_conds, ri);
+	}
+}
+
+/*
+ * Deparse GROUP BY as positions in the SELECT list (as postgres_fdw does),
+ * which the grouping expressions were added to with their sortgrouprefs.
+ */
+static void
+jdbc_append_group_by_clause(List *tlist, deparse_expr_cxt *context)
+{
+	Query	   *query = context->root->parse;
+	ListCell   *lc;
+	bool		first = true;
+
+	if (!query->groupClause)
+		return;
+	Assert(!query->groupingSets);
+
+	appendStringInfoString(context->buf, " GROUP BY ");
+	foreach(lc, query->groupClause)
+	{
+		SortGroupClause *grp = (SortGroupClause *) lfirst(lc);
+		TargetEntry *tle = get_sortgroupref_tle(grp->tleSortGroupRef, tlist);
+
+		if (!first)
+			appendStringInfoString(context->buf, ", ");
+		first = false;
+		appendStringInfo(context->buf, "%d", tle->resno);
 	}
 }
 
@@ -1227,6 +1256,10 @@ jdbc_deparse_select_stmt_for_rel(StringInfo buf,
 									 true, params_list, q_char);
 		}
 	}
+
+	/* Add GROUP BY clause for a grouped relation */
+	if (IS_UPPER_REL(baserel))
+		jdbc_append_group_by_clause(tlist, &context);
 
 	/* Add LIMIT clause if necessary; ADS puts TOP after SELECT instead */
 	if (has_limit && jdbc_get_dialect(fpinfo->server) != JDBC_DIALECT_ADS)

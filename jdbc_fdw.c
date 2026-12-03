@@ -2435,14 +2435,32 @@ jdbc_foreign_grouping_ok(PlannerInfo *root, RelOptInfo *grouped_rel)
 	foreach(lc, grouping_target->exprs)
 	{
 		Expr	   *expr = (Expr *) lfirst(lc);
+		Index		sgref = get_pathtarget_sortgroupref(grouping_target, i);
 		ListCell   *l;
+
+		if (sgref && get_sortgroupref_clause_noerr(sgref, query->groupClause))
+		{
+			TargetEntry *tle;
+
+			/*
+			 * A GROUP BY expression (as in postgres_fdw): it must be
+			 * shippable, and not a foreign param (see above).  Keep its
+			 * sortgroupref so the GROUP BY clause can refer to it.
+			 */
+			if (!jdbc_is_foreign_expr(root, grouped_rel, expr) ||
+				jdbc_is_foreign_param(root, grouped_rel, expr))
+				return false;
+			tle = makeTargetEntry(expr, list_length(tlist) + 1, NULL, false);
+			tle->ressortgroupref = sgref;
+			tlist = lappend(tlist, tle);
+		}
 
 		/*
 		 * Non-grouping expression we need to compute.  Can we ship it as-is
 		 * to the foreign server?
 		 */
-		if (jdbc_is_foreign_expr(root, grouped_rel, expr /* , true */ ) &&
-			!jdbc_is_foreign_param(root, grouped_rel, expr))
+		else if (jdbc_is_foreign_expr(root, grouped_rel, expr /* , true */ ) &&
+				 !jdbc_is_foreign_param(root, grouped_rel, expr))
 		{
 			/*
 			 * Yes, so add to tlist as-is; OK to suppress duplicates
@@ -2583,14 +2601,12 @@ jdbc_add_foreign_grouping_paths(PlannerInfo *root, RelOptInfo *input_rel,
 	Cost		total_cost;
 
 	/*
-	 * Nothing to be done, if there is no aggregation required. JDBC does not
-	 * support GROUP BY, GROUPING SET, HAVING, so also return when there are
-	 * those clauses.
+	 * Nothing to be done, if there is no aggregation or grouping required.
+	 * GROUPING SETS and HAVING are not pushed down.
 	 */
-	if (parse->groupClause ||
+	if ((!parse->hasAggs && !parse->groupClause) ||
 		parse->groupingSets ||
-		root->hasHavingQual ||
-		!parse->hasAggs)
+		root->hasHavingQual)
 		return;
 
 #if (PG_VERSION_NUM >= 110000)
