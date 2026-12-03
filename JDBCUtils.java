@@ -983,6 +983,11 @@ public class JDBCUtils {
     }
   }
 
+  /* see JDBCConnection.startCancelWatchdog */
+  public static void startCancelWatchdog(java.nio.ByteBuffer queryCancelPending, java.nio.ByteBuffer procDiePending) {
+    JDBCConnection.startCancelWatchdog(queryCancelPending, procDiePending);
+  }
+
   /* finalize all actived connection */
   public static void finalizeAllConns(long hashvalue) throws Exception {
     JDBCConnection.finalizeAllConns(hashvalue);
