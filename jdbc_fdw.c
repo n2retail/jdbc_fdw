@@ -21,6 +21,7 @@
 #include "commands/defrem.h"
 #include "commands/explain.h"
 #include "commands/vacuum.h"
+#include "utils/sampling.h"
 #if (PG_VERSION_NUM >= 180000)
 #include "commands/explain_state.h"
 #include "commands/explain_format.h"
@@ -179,6 +180,13 @@ typedef struct jdbcFdwScanState
 
 	/* for the execution of the result from java side */
 	int			resultSetID;
+
+	/*
+	 * With parameters the query is a prepared statement that is bound and
+	 * executed on the first fetch after Begin or ReScan.
+	 */
+	bool		params_pending;
+	bool		null_param;		/* a bound value is NULL: no rows */
 }			jdbcFdwScanState;
 
 /*
@@ -259,6 +267,18 @@ PG_FUNCTION_INFO_V1(jdbc_exec);
 static void jdbcGetForeignRelSize(PlannerInfo *root,
 								  RelOptInfo *baserel,
 								  Oid foreigntableid);
+/* Callback argument for jdbc_ec_member_matches_foreign */
+typedef struct
+{
+	Expr	   *current;		/* current expr, or NULL if not yet found */
+	List	   *already_used;	/* expressions already dealt with */
+} jdbc_ec_member_foreign_arg;
+
+static void jdbc_add_parameterized_paths(PlannerInfo *root, RelOptInfo *baserel);
+static void jdbc_bind_params_and_execute(ForeignScanState *node);
+static bool jdbc_ec_member_matches_foreign(PlannerInfo *root, RelOptInfo *rel,
+										   EquivalenceClass *ec, EquivalenceMember *em,
+										   void *arg);
 static void jdbcGetForeignPaths(PlannerInfo *root,
 								RelOptInfo *baserel,
 								Oid foreigntableid);
@@ -314,6 +334,8 @@ static void jdbcExplainForeignModify(ModifyTableState *mtstate,
 									 List *fdw_private,
 									 int subplan_index,
 									 ExplainState *es);
+static int	jdbc_acquire_sample_rows(Relation relation, int elevel, HeapTuple *rows,
+									 int targrows, double *totalrows, double *totaldeadrows);
 static bool jdbcAnalyzeForeignTable(Relation relation,
 									AcquireSampleRowsFunc *func,
 									BlockNumber *totalpages);
@@ -807,7 +829,136 @@ jdbcGetForeignPaths(PlannerInfo *root,
 									 NIL, /* no fdw_restrictinfo list */
 #endif
 									 NULL));	/* no fdw_private data */
-	return;
+
+	jdbc_add_parameterized_paths(root, baserel);
+}
+
+/*
+ * Callback for generate_implied_equalities_for_column: pick the next
+ * EquivalenceMember of baserel we haven't tried yet (as in postgres_fdw).
+ */
+static bool
+jdbc_ec_member_matches_foreign(PlannerInfo *root, RelOptInfo *rel,
+							   EquivalenceClass *ec, EquivalenceMember *em,
+							   void *arg)
+{
+	jdbc_ec_member_foreign_arg *state = (jdbc_ec_member_foreign_arg *) arg;
+	Expr	   *expr = em->em_expr;
+
+	if (state->current != NULL)
+		return equal(expr, state->current);
+	if (list_member(state->already_used, expr))
+		return false;
+	state->current = expr;
+	return true;
+}
+
+/*
+ * Add parameterized paths, which push join clauses down as remote WHERE
+ * conditions with the outer side's values bound per row.  Without them a
+ * join whose key comes from another relation fetches the whole remote table.
+ * Ported from postgresGetForeignPaths.
+ */
+static void
+jdbc_add_parameterized_paths(PlannerInfo *root, RelOptInfo *baserel)
+{
+	List	   *ppi_list = NIL;
+	ListCell   *lc;
+
+	/* Join clauses that can be moved to this rel and sent to the remote. */
+	foreach(lc, baserel->joininfo)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+		Relids		required_outer;
+		ParamPathInfo *param_info;
+
+		if (!join_clause_is_movable_to(rinfo, baserel))
+			continue;
+		if (!jdbc_is_foreign_expr(root, baserel, rinfo->clause))
+			continue;
+
+		required_outer = bms_union(rinfo->clause_relids, baserel->lateral_relids);
+		required_outer = bms_del_member(required_outer, baserel->relid);
+		if (bms_is_empty(required_outer))
+			continue;
+
+		param_info = get_baserel_parampathinfo(root, baserel, required_outer);
+		Assert(param_info != NULL);
+		ppi_list = list_append_unique_ptr(ppi_list, param_info);
+	}
+
+	/*
+	 * Equality joins live in EquivalenceClasses, not joininfo; generate the
+	 * implied "remote column = outer value" clauses one column at a time.
+	 */
+	if (baserel->has_eclass_joins)
+	{
+		jdbc_ec_member_foreign_arg arg;
+
+		arg.already_used = NIL;
+		for (;;)
+		{
+			List	   *clauses;
+
+			arg.current = NULL;
+			clauses = generate_implied_equalities_for_column(root, baserel,
+															 jdbc_ec_member_matches_foreign,
+															 (void *) &arg,
+															 baserel->lateral_referencers);
+			if (arg.current == NULL)
+				break;
+		
+			foreach(lc, clauses)
+			{
+				RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+				Relids		required_outer;
+				ParamPathInfo *param_info;
+
+				if (!jdbc_is_foreign_expr(root, baserel, rinfo->clause))
+					continue;
+
+				required_outer = bms_union(rinfo->clause_relids, baserel->lateral_relids);
+				required_outer = bms_del_member(required_outer, baserel->relid);
+				if (bms_is_empty(required_outer))
+					continue;
+
+				param_info = get_baserel_parampathinfo(root, baserel, required_outer);
+				Assert(param_info != NULL);
+				ppi_list = list_append_unique_ptr(ppi_list, param_info);
+			}
+			arg.already_used = lappend(arg.already_used, arg.current);
+		}
+	}
+
+	foreach(lc, ppi_list)
+	{
+		ParamPathInfo *param_info = (ParamPathInfo *) lfirst(lc);
+		double		rows;
+		int			width;
+		Cost		startup_cost;
+		Cost		total_cost;
+
+		estimate_path_cost_size(root, baserel, param_info->ppi_clauses,
+								&rows, &width, &startup_cost, &total_cost, NULL);
+		param_info->ppi_rows = rows;
+
+		add_path(baserel, (Path *)
+				 create_foreignscan_path(root, baserel,
+										 NULL,	/* default pathtarget */
+										 rows,
+#if PG_VERSION_NUM >= 180000
+										 0,
+#endif
+										 startup_cost,
+										 total_cost,
+										 NIL,	/* no pathkeys */
+										 param_info->ppi_req_outer,
+										 NULL,	/* no extra plan */
+#if PG_VERSION_NUM >= 170000
+										 NIL,	/* no fdw_restrictinfo list */
+#endif
+										 NIL)); /* no fdw_private */
+	}
 }
 
 /*
@@ -1313,7 +1464,18 @@ jdbcBeginForeignScan(ForeignScanState *node, int eflags)
 		fsstate->param_values = (const char **) palloc0(numParams * sizeof(char *));
 	else
 		fsstate->param_values = NULL;
-	(void) jq_exec_id(fsstate->jdbcUtilsInfo, fsstate->query, &fsstate->resultSetID);
+
+	/*
+	 * Parameter values (outer rows of a parameterized scan, or Params) are
+	 * only known at fetch time, so prepare now and execute in Iterate.
+	 */
+	if (numParams > 0)
+	{
+		(void) jq_prepare(fsstate->jdbcUtilsInfo, fsstate->query, NULL, &fsstate->resultSetID);
+		fsstate->params_pending = true;
+	}
+	else
+		(void) jq_exec_id(fsstate->jdbcUtilsInfo, fsstate->query, &fsstate->resultSetID);
 
 	/* Uninstall error context callback. */
 	jdbc_remove_error_callback(errcallback);
@@ -1332,12 +1494,63 @@ jdbcIterateForeignScan(ForeignScanState *node)
 	if (!fsstate->cursor_exists)
 		fsstate->cursor_exists = true;
 	ereport(DEBUG3, (errmsg("In jdbcIterateForeignScan")));
+	if (fsstate->params_pending)
+	{
+		jdbc_bind_params_and_execute(node);
+		fsstate->params_pending = false;
+	}
+	if (fsstate->null_param)
+	{
+		jdbc_remove_error_callback(errcallback);
+		return ExecClearTuple(node->ss.ss_ScanTupleSlot);
+	}
 	jq_iterate(fsstate->jdbcUtilsInfo, node, fsstate->retrieved_attrs, fsstate->resultSetID);
 
 	/* Uninstall error context callback. */
 	jdbc_remove_error_callback(errcallback);
 
 	return node->ss.ss_ScanTupleSlot;
+}
+
+/*
+ * Evaluate the scan's parameter expressions, bind them to the prepared
+ * statement in placeholder order, and execute it.
+ */
+static void
+jdbc_bind_params_and_execute(ForeignScanState *node)
+{
+	jdbcFdwScanState *fsstate = (jdbcFdwScanState *) node->fdw_state;
+	ExprContext *econtext = node->ss.ps.ps_ExprContext;
+	MemoryContext oldcontext;
+	ListCell   *lc;
+	int			i = 0;
+
+	/*
+	 * Parameters only appear as operands of strict operators in ANDed
+	 * clauses (jdbc_param_clause_is_safe), so a NULL one means no row can
+	 * match; don't send it, since the remote may compare NULLs differently.
+	 */
+	fsstate->null_param = false;
+	oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+	foreach(lc, fsstate->param_exprs)
+	{
+		ExprState  *expr_state = (ExprState *) lfirst(lc);
+		bool		isnull;
+		Datum		value = ExecEvalExpr(expr_state, econtext, &isnull);
+
+		if (isnull)
+		{
+			fsstate->null_param = true;
+			break;
+		}
+		jq_bind_sql_var(fsstate->jdbcUtilsInfo, exprType((Node *) expr_state->expr),
+						i, value, &isnull, fsstate->resultSetID);
+		i++;
+	}
+	MemoryContextSwitchTo(oldcontext);
+
+	if (!fsstate->null_param)
+		jq_exec_prepared_query(fsstate->jdbcUtilsInfo, fsstate->resultSetID);
 }
 
 /*
@@ -1350,6 +1563,14 @@ jdbcReScanForeignScan(ForeignScanState *node)
 	ErrorContextCallback *errcallback = jdbc_register_error_callback();
 
 	ereport(DEBUG3, (errmsg("In jdbcReScanForeignScan")));
+
+	/* Re-evaluate the parameters (new outer row) on the next fetch. */
+	if (fsstate->numParams > 0)
+	{
+		fsstate->params_pending = true;
+		jdbc_remove_error_callback(errcallback);
+		return;
+	}
 
 	if (!fsstate->cursor_exists || (!fsstate->resultSetID) > 0)
 		return;
@@ -1381,6 +1602,13 @@ jdbcEndForeignScan(ForeignScanState *node)
 	/* if fsstate is NULL, we are in EXPLAIN; nothing to do */
 	if (fsstate == NULL)
 		return;
+
+	/*
+	 * Close the prepared statement of a parameterized scan, unless another
+	 * scan's end already released (and closed) every connection.
+	 */
+	if (fsstate->numParams > 0 && jdbc_utils_obj_is_live(fsstate->jdbcUtilsInfo))
+		jq_release_resultset_id(fsstate->jdbcUtilsInfo, fsstate->resultSetID);
 
 	/* Release remote connection */
 	jdbc_release_jdbc_utils_obj();
@@ -2164,6 +2392,19 @@ jdbc_foreign_grouping_ok(PlannerInfo *root, RelOptInfo *grouped_rel)
 		return false;
 
 	/*
+	 * Nor with parameters in the remote conditions: a NULL parameter makes
+	 * the scan return no rows without querying (see
+	 * jdbc_bind_params_and_execute), which would lose the aggregate's own
+	 * row (count(*) = 0).
+	 */
+	foreach(lc, ofpinfo->remote_conds)
+	{
+		if (jdbc_clause_has_params(((RestrictInfo *) lfirst(lc))->clause,
+								   fpinfo->outerrel->relids))
+			return false;
+	}
+
+	/*
 	 * The targetlist expected from this node and the targetlist pushed down
 	 * to the foreign server may be different. The latter requires
 	 * sortgrouprefs to be set to push down GROUP BY clause, but should not
@@ -2910,15 +3151,11 @@ estimate_path_cost_size(PlannerInfo *root,
 	else
 	{
 		/*
-		 * We don't support join conditions in this mode (hence, no
-		 * parameterized paths can be made).
+		 * Use rows/width estimates made by set_baserel_size_estimates, or for
+		 * a parameterized path, the size with the join clauses applied.
 		 */
-		Assert(join_conds == NIL);
-
-		/*
-		 * Use rows/width estimates made by set_baserel_size_estimates.
-		 */
-		rows = baserel->rows;
+		rows = join_conds ? get_parameterized_baserel_size(root, baserel, join_conds)
+			: baserel->rows;
 		width = baserel->reltarget->width;
 
 		/*
@@ -2928,18 +3165,30 @@ estimate_path_cost_size(PlannerInfo *root,
 		retrieved_rows = clamp_row_est(rows / fpinfo->local_conds_sel);
 		retrieved_rows = Min(retrieved_rows, baserel->tuples);
 
-		/*
-		 * Cost as though this were a seqscan, which is pessimistic. We
-		 * effectively imagine the local_conds are being evaluated remotely,
-		 * too.
-		 */
 		startup_cost = 0;
 		run_cost = 0;
-		run_cost += seq_page_cost * baserel->pages;
-
 		startup_cost += baserel->baserestrictcost.startup;
 		cpu_per_tuple = cpu_tuple_cost + baserel->baserestrictcost.per_tuple;
-		run_cost += cpu_per_tuple * baserel->tuples;
+		if (join_conds)
+		{
+			/*
+			 * A parameterized scan is a keyed lookup per outer row; cost it
+			 * by the rows it returns, assuming the remote side can use an
+			 * index on the join key.  The per-query overhead is
+			 * fdw_startup_cost, added below.
+			 */
+			run_cost += cpu_per_tuple * retrieved_rows;
+		}
+		else
+		{
+			/*
+			 * Cost as though this were a seqscan, which is pessimistic. We
+			 * effectively imagine the local_conds are being evaluated
+			 * remotely, too.
+			 */
+			run_cost += seq_page_cost * baserel->pages;
+			run_cost += cpu_per_tuple * baserel->tuples;
+		}
 
 		total_cost = startup_cost + run_cost;
 	}
@@ -3114,8 +3363,92 @@ jdbcAnalyzeForeignTable(Relation relation,
 						AcquireSampleRowsFunc *func,
 						BlockNumber *totalpages)
 {
-	/* Not support now. */
-	return false;
+	/*
+	 * The remote row count isn't known until the sample scan finishes;
+	 * relpages only feeds jdbc_fdw's sequential-scan cost term.
+	 */
+	*func = jdbc_acquire_sample_rows;
+	*totalpages = 1;
+	return true;
+}
+
+/*
+ * jdbc_acquire_sample_rows
+ *		Read every row of the remote table and keep a random sample of
+ *		targrows of them (Vitter's reservoir sampling, as in postgres_fdw).
+ *		The number of rows read is the table's row count.
+ */
+static int
+jdbc_acquire_sample_rows(Relation relation, int elevel, HeapTuple *rows,
+						 int targrows, double *totalrows, double *totaldeadrows)
+{
+	ForeignTable *table = GetForeignTable(RelationGetRelid(relation));
+	ForeignServer *server = GetForeignServer(table->serverid);
+	UserMapping *user = GetUserMapping(relation->rd_rel->relowner, server->serverid);
+	JDBCUtilsInfo *jdbcUtilsInfo;
+	TupleTableSlot *slot;
+	MemoryContext tmp_cxt;
+	ReservoirStateData rstate;
+	StringInfoData sql;
+	List	   *retrieved_attrs;
+	double		samplerows = 0;
+	double		rowstoskip = -1;
+	int			numrows = 0;
+	int			resultSetID;
+	ErrorContextCallback *errcallback = jdbc_register_error_callback();
+
+	jdbcUtilsInfo = jdbc_get_jdbc_utils_obj(server, user, false);
+	initStringInfo(&sql);
+	jdbc_deparse_analyze_sql(&sql, relation, &retrieved_attrs, jdbcUtilsInfo->q_char);
+
+	slot = MakeSingleTupleTableSlot(RelationGetDescr(relation), &TTSOpsVirtual);
+	tmp_cxt = AllocSetContextCreate(CurrentMemoryContext, "jdbc_fdw analyze",
+									ALLOCSET_SMALL_SIZES);
+	reservoir_init_selection_state(&rstate, targrows);
+
+	(void) jq_exec_id(jdbcUtilsInfo, sql.data, &resultSetID);
+	for (;;)
+	{
+		MemoryContext oldcxt;
+
+		CHECK_FOR_INTERRUPTS();
+		oldcxt = MemoryContextSwitchTo(tmp_cxt);
+		jq_iterate_slot(jdbcUtilsInfo, slot, retrieved_attrs, resultSetID);
+		MemoryContextSwitchTo(oldcxt);
+		if (TTS_EMPTY(slot))
+			break;
+
+		samplerows += 1;
+		if (numrows < targrows)
+			rows[numrows++] = ExecCopySlotHeapTuple(slot);
+		else
+		{
+			if (rowstoskip < 0)
+				rowstoskip = reservoir_get_next_S(&rstate, samplerows, targrows);
+			if (rowstoskip <= 0)
+			{
+				int			k = (int) (targrows * sampler_random_fract(&rstate.randstate));
+
+				Assert(k >= 0 && k < targrows);
+				heap_freetuple(rows[k]);
+				rows[k] = ExecCopySlotHeapTuple(slot);
+			}
+			rowstoskip -= 1;
+		}
+		ExecClearTuple(slot);
+		MemoryContextReset(tmp_cxt);
+	}
+	jq_release_resultset_id(jdbcUtilsInfo, resultSetID);
+	ExecDropSingleTupleTableSlot(slot);
+	MemoryContextDelete(tmp_cxt);
+	jdbc_remove_error_callback(errcallback);
+
+	*totalrows = samplerows;
+	*totaldeadrows = 0;
+	ereport(elevel,
+			(errmsg("\"%s\": table contains %.0f rows, %d rows in sample",
+					RelationGetRelationName(relation), samplerows, numrows)));
+	return numrows;
 }
 
 

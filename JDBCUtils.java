@@ -110,7 +110,10 @@ public class JDBCUtils {
   public void clearResultSetID(int resultSetID) throws SQLException {
     try {
       checkConnExist();
-      resultSetInfoMap.remove(resultSetID);
+      resultSetInfo info = resultSetInfoMap.remove(resultSetID);
+      if (info != null && info.getPstmt() != null) {
+        info.getPstmt().close();
+      }
     } catch (Throwable e) {
       throw e;
     }
@@ -155,6 +158,22 @@ public class JDBCUtils {
     } catch (Throwable e) {
       throw e;
     }
+  }
+
+  /*
+   * execPreparedQuery
+   *      Execute the prepared SELECT of resultSetID with its bound parameters;
+   *      its rows are then read with getResultSet like any other result set.
+   */
+  public void execPreparedQuery(int resultSetID) throws SQLException {
+    checkConnExist();
+    PreparedStatement tmpPstmt = resultSetInfoMap.get(resultSetID).getPstmt();
+    checkPstmt(tmpPstmt);
+    /* executeQuery closes the previous ResultSet; every placeholder is re-bound */
+    ResultSet tmpResultSet = tmpPstmt.executeQuery();
+    int tmpNumberOfColumns = tmpResultSet.getMetaData().getColumnCount();
+    resultSetInfoMap.put(
+        resultSetID, new resultSetInfo(tmpResultSet, tmpNumberOfColumns, 0, tmpPstmt));
   }
 
   /*
@@ -243,10 +262,15 @@ public class JDBCUtils {
       } else {
         /*
          * All of resultSet's rows have been returned to the C code.
-         * Close tmpResultSet's statement
+         * A prepared query is executed again with new parameters, so keep
+         * its statement; otherwise close tmpResultSet's statement.
          */
-        tmpResultSet.getStatement().close();
-        clearResultSetID(resultSetID);
+        if (resultSetInfoMap.get(resultSetID).getPstmt() != null) {
+          tmpResultSet.close();
+        } else {
+          tmpResultSet.getStatement().close();
+          clearResultSetID(resultSetID);
+        }
         return null;
       }
     } catch (Throwable e) {
@@ -678,7 +702,12 @@ public class JDBCUtils {
       checkConnExist();
       PreparedStatement tmpPstmt = resultSetInfoMap.get(resultSetID).getPstmt();
       checkPstmt(tmpPstmt);
-      tmpPstmt.setNull(attnum, Types.NULL);
+      try {
+        tmpPstmt.setNull(attnum, Types.NULL);
+      } catch (SQLException e) {
+        /* Some drivers (Advantage) need a concrete type for a NULL */
+        tmpPstmt.setNull(attnum, Types.VARCHAR);
+      }
       resultSetInfoMap.get(resultSetID).setPstmt(tmpPstmt);
     } catch (Throwable e) {
       throw e;

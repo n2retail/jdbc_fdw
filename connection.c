@@ -361,6 +361,29 @@ jdbc_release_jdbc_utils_obj(void)
 }
 
 /*
+ * Is jdbcUtilsInfo still a cached, open connection?  jdbc_release_jdbc_utils_obj
+ * frees every connection when any scan ends, so a scan that ends later must
+ * not use its pointer; this only compares it, never dereferences it.
+ */
+bool
+jdbc_utils_obj_is_live(JDBCUtilsInfo * jdbcUtilsInfo)
+{
+	HASH_SEQ_STATUS scan;
+	JdbcUtilCacheEntry *entry;
+	bool		live = false;
+
+	if (JdbcUtilsHash == NULL || jdbcUtilsInfo == NULL)
+		return false;
+	hash_seq_init(&scan, JdbcUtilsHash);
+	while ((entry = (JdbcUtilCacheEntry *) hash_seq_search(&scan)))
+	{
+		if (entry->jdbcUtilsInfo == jdbcUtilsInfo)
+			live = true;
+	}
+	return live;
+}
+
+/*
  * Report an error we got from the remote server.
  *
  * elevel: error level to use (typically ERROR, but might be less) res:

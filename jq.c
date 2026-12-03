@@ -701,8 +701,17 @@ jq_release_resultset_id(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID)
 TupleTableSlot *
 jq_iterate(JDBCUtilsInfo * jdbcUtilsInfo, ForeignScanState *node, List *retrieved_attrs, int resultSetID)
 {
+	return jq_iterate_slot(jdbcUtilsInfo, node->ss.ss_ScanTupleSlot, retrieved_attrs, resultSetID);
+}
+
+/*
+ * jq_iterate_slot: Read the next row into the given slot; the slot is left
+ * empty at the end of the result set.
+ */
+TupleTableSlot *
+jq_iterate_slot(JDBCUtilsInfo * jdbcUtilsInfo, TupleTableSlot *tupleSlot, List *retrieved_attrs, int resultSetID)
+{
 	jobject		JDBCUtilsObject;
-	TupleTableSlot *tupleSlot = node->ss.ss_ScanTupleSlot;
 	TupleDesc	tupleDescriptor = tupleSlot->tts_tupleDescriptor;
 	jclass		JDBCUtilsClass;
 	jmethodID	idResultSet;
@@ -1972,4 +1981,25 @@ jq_describe_tables(JDBCUtilsInfo * jdbcUtilsInfo, List *table_names)
 		schema_list = lappend(schema_list, tableInfo);
 	}
 	return schema_list;
+}
+
+/*
+ * jq_exec_prepared_query
+ *		Execute the prepared SELECT of resultSetID with the values bound by
+ *		jq_bind_sql_var; read the rows with jq_iterate.
+ */
+void
+jq_exec_prepared_query(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID)
+{
+	jmethodID	idExecPreparedQuery;
+	jclass		JDBCUtilsClass;
+	jobject		JDBCUtilsObject;
+
+	jq_get_JDBCUtils(jdbcUtilsInfo, &JDBCUtilsClass, &JDBCUtilsObject);
+	idExecPreparedQuery = (*Jenv)->GetMethodID(Jenv, JDBCUtilsClass, "execPreparedQuery", "(I)V");
+	if (idExecPreparedQuery == NULL)
+		ereport(ERROR, (errmsg("Failed to find the JDBCUtils.execPreparedQuery method!")));
+	jq_exception_clear();
+	(*Jenv)->CallVoidMethod(Jenv, JDBCUtilsObject, idExecPreparedQuery, resultSetID);
+	jq_get_exception();
 }

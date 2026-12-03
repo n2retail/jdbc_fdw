@@ -151,6 +151,8 @@ static void jdbc_deparse_relabel_type(RelabelType *node, deparse_expr_cxt *conte
 static void jdbc_deparse_bool_expr(BoolExpr *node, deparse_expr_cxt *context);
 static void jdbc_deparse_null_test(NullTest *node, deparse_expr_cxt *context);
 static void jdbc_append_limit_clause(deparse_expr_cxt *context);
+static void jdbc_deparse_param_placeholder(Expr *node, deparse_expr_cxt *context);
+static bool jdbc_param_clause_is_safe(Expr *expr, Relids relids);
 static void jdbc_append_top_clause(StringInfo buf, PlannerInfo *root);
 static void jdbc_deparse_array_expr(ArrayExpr *node, deparse_expr_cxt *context);
 static void jdbc_append_function_name(Oid funcid, deparse_expr_cxt *context);
@@ -212,7 +214,9 @@ deparseExplicitTargetList(List *tlist,
 	}
 
 	if (i == 0 && !is_returning)
-		appendStringInfoString(buf, "NULL");
+		appendStringInfoString(buf,
+							   jdbc_get_dialect(((jdbcFdwRelationInfo *) context->foreignrel->fdw_private)->server) == JDBC_DIALECT_ADS
+							   ? "1" : "NULL");
 }
 
 
@@ -318,6 +322,17 @@ jdbc_is_foreign_expr(PlannerInfo *root,
 	/* Expressions examined here should be boolean, ie noncollatable */
 	Assert(loc_cxt.collation == InvalidOid);
 	Assert(loc_cxt.state == FDW_COLLATE_NONE);
+
+	/*
+	 * A remote clause with parameters must be a strict operator with each
+	 * parameter as a direct operand.  A NULL parameter then makes the clause
+	 * NULL, and the scan returns no rows without asking the remote server,
+	 * whose NULL handling may differ (ADS matches blank fields to NULL).
+	 */
+	if (!jdbc_param_clause_is_safe(expr, IS_UPPER_REL(baserel) ?
+								   ((jdbcFdwRelationInfo *) baserel->fdw_private)->outerrel->relids :
+								   baserel->relids))
+		return false;
 
 	/*
 	 * An expression which includes any mutable functions can't be sent over
@@ -446,7 +461,13 @@ jdbc_foreign_expr_walker(Node *node,
 				}
 				else
 				{
-					/* Var belongs to some other table */
+					/*
+					 * Var belongs to some other table: it is sent as a bound
+					 * parameter of a parameterized scan, so its type must be
+					 * one jq_bind_sql_var can bind.
+					 */
+					if (!jdbc_is_bindable_type(var->vartype))
+						return false;
 					if (var->varcollid != InvalidOid &&
 						var->varcollid != DEFAULT_COLLATION_OID)
 						return false;
@@ -481,8 +502,16 @@ jdbc_foreign_expr_walker(Node *node,
 			break;
 		case T_Param:
 			{
-				/* Parameter is unsupported */
-				return false;
+				Param	   *p = (Param *) node;
+
+				/* Sent as a bound parameter, like an outer Var. */
+				if (!jdbc_is_bindable_type(p->paramtype))
+					return false;
+				if (p->paramcollid != InvalidOid &&
+					p->paramcollid != DEFAULT_COLLATION_OID)
+					return false;
+				collation = InvalidOid;
+				state = FDW_COLLATE_NONE;
 			}
 			break;
 #if PG_VERSION_NUM < 120000
@@ -675,6 +704,8 @@ jdbc_foreign_expr_walker(Node *node,
 				else if (inner_cxt.state == FDW_COLLATE_SAFE &&
 						 collation == inner_cxt.collation)
 					state = FDW_COLLATE_SAFE;
+				else if (collation == DEFAULT_COLLATION_OID)
+					state = FDW_COLLATE_NONE;	/* as postgres_fdw */
 				else
 					state = FDW_COLLATE_UNSAFE;
 			}
@@ -1150,9 +1181,14 @@ jdbc_deparse_target_list(StringInfo buf,
 		}
 	}
 
-	/* Don't generate bad syntax if no undropped columns */
+	/*
+	 * Don't generate bad syntax if no undropped columns.  ADS doesn't accept
+	 * "SELECT NULL FROM ...", so select a constant there.
+	 */
 	if (first)
-		appendStringInfoString(buf, "NULL");
+		appendStringInfoString(buf,
+							   jdbc_get_dialect(GetForeignServer(GetForeignTable(RelationGetRelid(rel))->serverid)) == JDBC_DIALECT_ADS
+							   ? "1" : "NULL");
 }
 
 /*
@@ -1371,7 +1407,7 @@ jdbc_deparse_analyze_sql(StringInfo buf, Relation rel, List **retrieved_attrs, c
 	appendStringInfoString(buf, "SELECT ");
 	for (i = 0; i < tupdesc->natts; i++)
 	{
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, i - 1);
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
 
 		/* Ignore dropped columns. */
 		if (attr->attisdropped)
@@ -1678,12 +1714,7 @@ jdbc_deparse_expr(Expr *node, deparse_expr_cxt *context)
 			jdbc_deparse_const((Const *) node, context);
 			break;
 		case T_Param:
-
-			/*
-			 * Does not reach here because foreign_expr_walker returns false.
-			 */
-			elog(ERROR, "Parameter is unsupported");
-			Assert(false);
+			jdbc_deparse_param_placeholder((Expr *) node, context);
 			break;
 #if PG_VERSION_NUM < 120000
 		case T_ArrayRef:
@@ -1750,10 +1781,119 @@ jdbc_deparse_var(Var *node, deparse_expr_cxt *context)
 		jdbc_deparse_column_ref(buf, node->varno, node->varattno, context->root, qualify_col, context->q_char);
 	}
 	else
+		jdbc_deparse_param_placeholder((Expr *) node, context);
+}
+
+/*
+ * Deparse an expression evaluated locally and sent as a parameter (a Var of
+ * another relation in a parameterized scan, or a Param) as a JDBC "?"
+ * placeholder.  Each occurrence gets its own placeholder, so params_list
+ * holds the expressions in placeholder order.  Without a params_list (cost
+ * estimation) the value is unknown and NULL stands in.
+ */
+static void
+jdbc_deparse_param_placeholder(Expr *node, deparse_expr_cxt *context)
+{
+	if (context->params_list)
 	{
-		/* Does not reach here. */
-		elog(ERROR, "Parameter is unsupported");
-		Assert(false);
+		*context->params_list = lappend(*context->params_list, node);
+		appendStringInfoChar(context->buf, '?');
+	}
+	else
+		appendStringInfoString(context->buf, "NULL");
+}
+
+/*
+ * Is node a value sent as a parameter: a Param or a Var of another relation,
+ * possibly under binary-compatible relabeling?
+ */
+static bool
+jdbc_is_param_leaf(Node *node, Relids relids)
+{
+	while (node && IsA(node, RelabelType))
+		node = (Node *) ((RelabelType *) node)->arg;
+	if (node == NULL)
+		return false;
+	if (IsA(node, Param))
+		return true;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		return !(bms_is_member(var->varno, relids) && var->varlevelsup == 0);
+	}
+	return false;
+}
+
+static bool
+jdbc_contains_param_leaf_walker(Node *node, Relids relids)
+{
+	if (node == NULL)
+		return false;
+	if (jdbc_is_param_leaf(node, relids))
+		return true;
+	return expression_tree_walker(node, jdbc_contains_param_leaf_walker, (void *) relids);
+}
+
+/*
+ * Does the clause contain a value sent as a parameter?
+ */
+bool
+jdbc_clause_has_params(Expr *expr, Relids relids)
+{
+	return jdbc_contains_param_leaf_walker((Node *) expr, relids);
+}
+
+/*
+ * See jdbc_is_foreign_expr: clauses with parameters must be a strict OpExpr
+ * whose parameters are direct operands.
+ */
+static bool
+jdbc_param_clause_is_safe(Expr *expr, Relids relids)
+{
+	OpExpr	   *op;
+	ListCell   *lc;
+
+	if (!jdbc_contains_param_leaf_walker((Node *) expr, relids))
+		return true;
+	if (!IsA(expr, OpExpr))
+		return false;
+	op = (OpExpr *) expr;
+	if (!func_strict(op->opfuncid))
+		return false;
+	foreach(lc, op->args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+
+		if (jdbc_contains_param_leaf_walker(arg, relids) && !jdbc_is_param_leaf(arg, relids))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Types jq_bind_sql_var can bind to a JDBC PreparedStatement.
+ */
+bool
+jdbc_is_bindable_type(Oid type)
+{
+	switch (type)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+		case NUMERICOID:
+		case BOOLOID:
+		case BPCHAROID:
+		case VARCHAROID:
+		case TEXTOID:
+		case DATEOID:
+		case TIMESTAMPOID:
+			return true;
+		default:
+			return false;
 	}
 }
 
@@ -2535,3 +2675,4 @@ jdbc_func_exist_in_list(char *funcname, const char **funclist)
 	}
 	return false;
 }
+

@@ -73,6 +73,8 @@ extern int	jq_server_version(const JDBCUtilsInfo * jdbcUtilsInfo);
 extern char *jq_result_error_field(const Jresult * res, int fieldcode);
 extern PGTransactionStatusType jq_transaction_status(const JDBCUtilsInfo * jdbcUtilsInfo);
 extern TupleTableSlot *jq_iterate(JDBCUtilsInfo * jdbcUtilsInfo, ForeignScanState *node, List *retrieved_attrs, int resultSetID);
+extern void jq_exec_prepared_query(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID);
+extern TupleTableSlot *jq_iterate_slot(JDBCUtilsInfo * jdbcUtilsInfo, TupleTableSlot *tupleSlot, List *retrieved_attrs, int resultSetID);
 extern void jq_iterate_all_row(FunctionCallInfo fcinfo, JDBCUtilsInfo * jdbcUtilsInfo, TupleDesc tupleDescriptor, int resultSetID);
 extern List *jq_get_column_infos_without_key(JDBCUtilsInfo * jdbcUtilsInfo, int *resultSetID, int *column_num);
 extern void *jq_bind_sql_var(JDBCUtilsInfo * jdbcUtilsInfo, Oid type, int attnum, Datum value, bool *isnull, int resultSetID);
