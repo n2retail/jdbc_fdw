@@ -3848,7 +3848,12 @@ jdbc_remove_error_callback(ErrorContextCallback *errcallback)
 static void
 jdbc_error_callback(void *arg)
 {
-	jdbc_release_jdbc_utils_obj();
+	/*
+	 * Nothing to do: connections are released by the transaction abort
+	 * callback.  Releasing here (as before) cancels remote statements, and a
+	 * failed cancel's WARNING can't be reported from inside error handling
+	 * ("errstart was not called"; earlier a re-entrant release crashed).
+	 */
 }
 
 #if PG_VERSION_NUM >= 140000

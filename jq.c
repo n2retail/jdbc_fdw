@@ -110,6 +110,7 @@ static void jdbc_destroy_jvm();
  * JVM attach function
  */
 static void jdbc_attach_jvm(void);
+static void jq_start_cancel_watchdog(void);
 
 /*
  * JVM detach function
@@ -484,6 +485,8 @@ jdbc_create_JDBC_connection(const ForeignServer *server, const UserMapping *user
 	 */
 	querytimeout_string = (char *) palloc0(intSize);
 	snprintf(querytimeout_string, intSize, "%d", opts.querytimeout);
+	/* before connecting: the connect itself may need interrupting */
+	jq_start_cancel_watchdog();
 	stringArray[0] = (*Jenv)->NewStringUTF(Jenv, opts.drivername);
 	stringArray[1] = (*Jenv)->NewStringUTF(Jenv, opts.url);
 	stringArray[2] = (*Jenv)->NewStringUTF(Jenv, opts.username);
@@ -1492,6 +1495,8 @@ jq_get_exception()
 
 		/* determines if an exception is being thrown */
 		exc = (*Jenv)->ExceptionOccurred(Jenv);
+		/* JNI calls are not allowed while an exception is pending */
+		(*Jenv)->ExceptionClear(Jenv);
 		/* get to the message and stack trace one as String */
 		objectClass = (*Jenv)->FindClass(Jenv, "java/lang/Object");
 		if (objectClass == NULL)
@@ -1502,6 +1507,12 @@ jq_get_exception()
 		exceptionMsg = (jstring) (*Jenv)->CallObjectMethod(Jenv, exc, exceptionMsgID);
 		exceptionString = jdbc_convert_string_to_cstring((jobject) exceptionMsg);
 		err_msg = pstrdup(exceptionString);
+		/*
+		 * If the call failed because the cancel watchdog broke it (or a
+		 * cancel arrived meanwhile), report PostgreSQL's own cancel or
+		 * timeout rather than the broken connection.
+		 */
+		CHECK_FOR_INTERRUPTS();
 		ereport(ERROR, (errmsg("remote server returned an error"),
 						errdetail("%s", err_msg)));
 	}
@@ -2037,4 +2048,66 @@ jq_get_affected_rows(JDBCUtilsInfo * jdbcUtilsInfo, int resultSetID)
 	rows = (int) (*Jenv)->CallIntMethod(Jenv, JDBCUtilsObject, idGetNumberOfAffectedRows, resultSetID);
 	jq_get_exception();
 	return rows;
+}
+
+/*
+ * jq_drop_all_connections
+ *		Close and forget every cached JDBC connection (from the transaction
+ *		abort callback, so errors are cleared rather than raised).
+ */
+void
+jq_drop_all_connections(void)
+{
+	jclass		JDBCUtilsClass;
+	jmethodID	method;
+
+	if (jvm == NULL)
+		return;
+	if (Jenv == NULL)
+		jdbc_attach_jvm();
+
+	JDBCUtilsClass = (*Jenv)->FindClass(Jenv, "JDBCUtils");
+	if (JDBCUtilsClass == NULL)
+	{
+		(*Jenv)->ExceptionClear(Jenv);
+		return;
+	}
+	method = (*Jenv)->GetStaticMethodID(Jenv, JDBCUtilsClass, "finalizeAllConns", "(J)V");
+	if (method != NULL)
+		(*Jenv)->CallStaticVoidMethod(Jenv, JDBCUtilsClass, method, (jlong) 0);
+	if ((*Jenv)->ExceptionCheck(Jenv))
+		(*Jenv)->ExceptionClear(Jenv);
+}
+
+/*
+ * jq_start_cancel_watchdog
+ *		Give the JVM a view of this backend's cancel flags, so a watchdog
+ *		thread can break a JDBC call stuck on an unresponsive server (see
+ *		JDBCConnection.startCancelWatchdog).  Started once per backend.
+ */
+static void
+jq_start_cancel_watchdog(void)
+{
+	static bool started = false;
+	jclass		JDBCUtilsClass;
+	jmethodID	method;
+	jobject		cancel_buf;
+	jobject		die_buf;
+
+	if (started)
+		return;
+	JDBCUtilsClass = (*Jenv)->FindClass(Jenv, "JDBCUtils");
+	if (JDBCUtilsClass == NULL)
+		ereport(ERROR, (errmsg("JDBCUtils class could not be created")));
+	method = (*Jenv)->GetStaticMethodID(Jenv, JDBCUtilsClass, "startCancelWatchdog",
+										"(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V");
+	if (method == NULL)
+		ereport(ERROR, (errmsg("Failed to find the JDBCUtils.startCancelWatchdog method")));
+	StaticAssertStmt(sizeof(QueryCancelPending) == sizeof(int32), "sig_atomic_t must be 32 bits");
+	cancel_buf = (*Jenv)->NewDirectByteBuffer(Jenv, (void *) &QueryCancelPending, sizeof(QueryCancelPending));
+	die_buf = (*Jenv)->NewDirectByteBuffer(Jenv, (void *) &ProcDiePending, sizeof(ProcDiePending));
+	jq_exception_clear();
+	(*Jenv)->CallStaticVoidMethod(Jenv, JDBCUtilsClass, method, cancel_buf, die_buf);
+	jq_get_exception();
+	started = true;
 }

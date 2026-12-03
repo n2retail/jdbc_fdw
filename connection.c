@@ -337,27 +337,41 @@ jdbc_release_jdbc_utils_obj(void)
 	HASH_SEQ_STATUS scan;
 	JdbcUtilCacheEntry *entry;
 
+	static bool releasing = false;
+
 	/* there is no JDBCUtils object, do nothing */
 	if (JdbcUtilsHash == NULL)
 		return;
 
 	/*
-	 * Scan all connection cache entries and release its resource
+	 * jq_cancel reports a failed cancel as a WARNING, and the error context
+	 * callback that called us runs again for it; don't re-enter.
+	 */
+	if (releasing)
+		return;
+	releasing = true;
+
+	/*
+	 * Scan all connection cache entries and release its resource.  Detach
+	 * each entry before cancelling, so nothing can free it twice.
 	 */
 	hash_seq_init(&scan, JdbcUtilsHash);
 	while ((entry = (JdbcUtilCacheEntry *) hash_seq_search(&scan)))
 	{
+		JDBCUtilsInfo *info = entry->jdbcUtilsInfo;
+
 		/* Ignore cache entry if no open connection right now */
-		if (entry->jdbcUtilsInfo == NULL)
+		if (info == NULL)
 			continue;
+		entry->jdbcUtilsInfo = NULL;
 
 		/* release JDBCUtils resource */
-		jq_cancel(entry->jdbcUtilsInfo);
-		entry->jdbcUtilsInfo->JDBCUtilsObject = NULL;
-		pfree(entry->jdbcUtilsInfo);
-		entry->jdbcUtilsInfo = NULL;
+		jq_cancel(info);
+		info->JDBCUtilsObject = NULL;
+		pfree(info);
 	}
 	jq_finish();
+	releasing = false;
 }
 
 /*
@@ -469,18 +483,29 @@ jdbcfdw_xact_callback(XactEvent event, void *arg)
 		hash_seq_init(&scan, JdbcUtilsHash);
 		while ((entry = (JdbcUtilCacheEntry *) hash_seq_search(&scan)))
 		{
+			JDBCUtilsInfo *info = entry->jdbcUtilsInfo;
+
 			/* Ignore cache entry if no open connection right now */
-			if (entry->jdbcUtilsInfo == NULL)
+			if (info == NULL)
 				continue;
+			/* detach first: a failed cancel's WARNING may re-enter release */
+			entry->jdbcUtilsInfo = NULL;
 
 			/* release JDBCUtils resource */
-			jq_cancel(entry->jdbcUtilsInfo);
-			entry->jdbcUtilsInfo->JDBCUtilsObject = NULL;
-			pfree(entry->jdbcUtilsInfo);
-			entry->jdbcUtilsInfo = NULL;
+			jq_cancel(info);
+			info->JDBCUtilsObject = NULL;
+			pfree(info);
 		}
 
 		jq_release_all_result_sets();
+
+		/*
+		 * The abort may come from a broken connection (the remote restarted,
+		 * the network dropped); drop the cached JDBC connections so the next
+		 * query reconnects instead of failing on a dead socket.
+		 */
+		if (event == XACT_EVENT_ABORT)
+			jq_drop_all_connections();
 		jq_finish();
 		xact_got_connection = false;
 	}
