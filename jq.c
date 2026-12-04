@@ -1217,18 +1217,23 @@ jq_bind_sql_var(JDBCUtilsInfo * jdbcUtilsInfo, Oid type, int attnum, Datum value
 
 		case NUMERICOID:
 			{
-				Datum		valueDatum = DirectFunctionCall1(numeric_float8, value);
-				float8		dat = DatumGetFloat8(valueDatum);
+				/*
+				 * Bind exactly, as a BigDecimal: a double (as before) can't
+				 * hold 12.3456, so equality with a NUMERIC column could fail.
+				 */
+				char	   *text = DatumGetCString(DirectFunctionCall1(numeric_out, value));
+				jstring		jtext = (*Jenv)->NewStringUTF(Jenv, text);
 
-				idBindPreparedStatement = (*Jenv)->GetMethodID(Jenv, JDBCUtilsClass, "bindDoublePreparedStatement",
-															   "(DII)V");
+				idBindPreparedStatement = (*Jenv)->GetMethodID(Jenv, JDBCUtilsClass, "bindBigDecimalPreparedStatement",
+															   "(Ljava/lang/String;II)V");
 				if (idBindPreparedStatement == NULL)
 				{
-					ereport(ERROR, (errmsg("Failed to find the JDBCUtils.bindDouble method!")));
+					ereport(ERROR, (errmsg("Failed to find the JDBCUtils.bindBigDecimal method!")));
 				}
 				jq_exception_clear();
-				(*Jenv)->CallObjectMethod(Jenv, jdbcUtilsInfo->JDBCUtilsObject, idBindPreparedStatement, dat, attnum, resultSetID);
+				(*Jenv)->CallObjectMethod(Jenv, jdbcUtilsInfo->JDBCUtilsObject, idBindPreparedStatement, jtext, attnum, resultSetID);
 				jq_get_exception();
+				(*Jenv)->DeleteLocalRef(Jenv, jtext);
 				break;
 			}
 		case BOOLOID:

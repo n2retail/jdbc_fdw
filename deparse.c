@@ -58,6 +58,8 @@
 #include "parser/parsetree.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
+#include "utils/array.h"
+#include "nodes/makefuncs.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 #include "optimizer/tlist.h"
@@ -894,6 +896,26 @@ jdbc_foreign_expr_walker(Node *node,
 				 */
 				if (!jdbc_is_builtin(oe->opno))
 					return false;
+
+				/*
+				 * A constant array that is NULL, empty or holds a NULL is
+				 * evaluated locally: its SQL semantics (x IN (NULL), NOT IN
+				 * with a NULL) aren't worth reproducing remotely.
+				 */
+				{
+					Node	   *array = jdbc_strip_array_relabel(lsecond(oe->args));
+
+					if (IsA(array, Const))
+					{
+						Const	   *c = (Const *) array;
+
+						if (c->constisnull ||
+							ArrayGetNItems(ARR_NDIM(DatumGetArrayTypeP(c->constvalue)),
+										   ARR_DIMS(DatumGetArrayTypeP(c->constvalue))) == 0 ||
+							array_contains_nulls(DatumGetArrayTypeP(c->constvalue)))
+							return false;
+					}
+				}
 
 				/* ADS: only IN / NOT IN over strings, numbers and dates */
 				if (glob_cxt->ads)
@@ -2679,9 +2701,6 @@ jdbc_deparse_scalar_array_op_expr(ScalarArrayOpExpr *node, deparse_expr_cxt *con
 	Expr	   *arg2;
 	Form_pg_operator form;
 	char	   *opname = NULL;
-	Oid			typoutput;
-	bool		typIsVarlena;
-	char	   *extval;
 	bool		useIn = false;
 
 	/* Retrieve information about the operator from system catalog. */
@@ -2728,93 +2747,50 @@ jdbc_deparse_scalar_array_op_expr(ScalarArrayOpExpr *node, deparse_expr_cxt *con
 	{
 		case T_Const:
 			{
+				/*
+				 * Deparse each element as a constant of the element type
+				 * (numbers bare, strings quoted for the dialect).  The text
+				 * form of the array was split by hand before, which quoted
+				 * every element of most array types (ADS rejects
+				 * NUMERIC_COL IN ('1', '2')) and broke on commas or quotes
+				 * inside strings.  Empty arrays and NULL elements never get
+				 * here (jdbc_foreign_expr_walker keeps them local).
+				 */
 				Const	   *c = (Const *) arg2;
-				bool		isstr = false;
-				const char *valptr;
-				int			i = -1;
-				bool		deparseLeft = true;
+				Oid			elemtype = get_element_type(c->consttype);
+				int16		elemlen;
+				bool		elembyval;
+				char		elemalign;
+				Datum	   *elems;
+				bool	   *nulls;
+				int			nelems;
+				int			i;
 
-				if (!c->constisnull)
+				Assert(!c->constisnull && OidIsValid(elemtype));
+				get_typlenbyvalalign(elemtype, &elemlen, &elembyval, &elemalign);
+				deconstruct_array(DatumGetArrayTypeP(c->constvalue), elemtype, elemlen,
+								  elembyval, elemalign, &elems, &nulls, &nelems);
+				for (i = 0; i < nelems; i++)
 				{
-					getTypeOutputInfo(c->consttype,
-									  &typoutput, &typIsVarlena);
-					extval = OidOutputFunctionCall(typoutput, c->constvalue);
+					Const	   *elem = makeConst(elemtype, -1, c->constcollid, elemlen,
+												 elems[i], nulls[i], elembyval);
 
-					/* Determine array type */
-					switch (c->consttype)
+					if (useIn)
 					{
-						case INT4ARRAYOID:
-						case OIDARRAYOID:
-							isstr = false;
-							break;
-						default:
-							isstr = true;
-							break;
+						if (i > 0)
+							appendStringInfoString(buf, ", ");
 					}
-
-					for (valptr = extval; *valptr; valptr++)
+					else
 					{
-						char		ch = *valptr;
-
-						i++;
-
-						if (useIn)
-						{
-							if (i == 0 && isstr)
-								appendStringInfoChar(buf, '\'');
-						}
-						else if (deparseLeft)
-						{
-							/* Deparse left operand. */
-							jdbc_deparse_expr(arg1, context);
-							/* Append operator */
-							appendStringInfo(buf, " %s ", opname);
-							if (isstr)
-								appendStringInfoChar(buf, '\'');
-							deparseLeft = false;
-						}
-
-						/*
-						 * Remove '{', '}' and \" character from the string.
-						 * Because this syntax is not recognize by the remote
-						 * Sqlite server.
-						 */
-						if ((ch == '{' && i == 0) || (ch == '}' && (i == (strlen(extval) - 1))) || ch == '\"')
-							continue;
-
-						if (ch == ',')
-						{
-							if (useIn)
-							{
-								if (isstr)
-									appendStringInfoChar(buf, '\'');
-								appendStringInfoChar(buf, ch);
-								appendStringInfoChar(buf, ' ');
-								if (isstr)
-									appendStringInfoChar(buf, '\'');
-							}
-							else
-							{
-								if (isstr)
-									appendStringInfoChar(buf, '\'');
-								if (node->useOr)
-									appendStringInfoString(buf, " OR ");
-								else
-									appendStringInfoString(buf, " AND ");
-								deparseLeft = true;
-							}
-							continue;
-						}
-						appendStringInfoChar(buf, ch);
+						if (i > 0)
+							appendStringInfoString(buf, node->useOr ? " OR " : " AND ");
+						appendStringInfoChar(buf, '(');
+						jdbc_deparse_expr(arg1, context);
+						appendStringInfo(buf, " %s ", opname);
 					}
-
-					if (isstr)
-						appendStringInfoChar(buf, '\'');
-				}
-				else
-				{
-					appendStringInfoString(buf, " NULL");
-					return;
+					jdbc_deparse_const(elem, context);
+					if (!useIn)
+						appendStringInfoChar(buf, ')');
 				}
 			}
 			break;

@@ -796,6 +796,19 @@ public class JDBCUtils {
   }
 
   /*
+   * bindBigDecimalPreparedStatement
+   *      Bind an exact decimal, given as text, to the PreparedStatement
+   */
+  public void bindBigDecimalPreparedStatement(String values, int attnum, int resultSetID)
+      throws SQLException {
+    checkConnExist();
+    PreparedStatement tmpPstmt = resultSetInfoMap.get(resultSetID).getPstmt();
+    checkPstmt(tmpPstmt);
+    tmpPstmt.setBigDecimal(attnum, new java.math.BigDecimal(values));
+    resultSetInfoMap.get(resultSetID).setPstmt(tmpPstmt);
+  }
+
+  /*
    * bindBooleanPreparedStatement
    *      Bind the value to the PreparedStatement object based on the query
    */
